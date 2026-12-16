@@ -37,16 +37,16 @@ def format_company_name(slug: str) -> str:
 
 
 def normalize_interval(raw: Any) -> Literal["yearly", "hourly", "monthly", "unknown"]:
-    if not raw:
+    if raw is None or not str(raw).strip():
         return "yearly"
-    low = str(raw).lower()
+    low = str(raw).strip().lower()
     if "hour" in low or "/hr" in low:
         return "hourly"
     if "month" in low or "/mo" in low:
         return "monthly"
     if any(k in low for k in ("year", "annual", "/yr")):
         return "yearly"
-    return "yearly"
+    return "unknown"
 
 
 def dispatch_ats(
@@ -60,20 +60,25 @@ def dispatch_ats(
     if target.ats == "ashby":
         from assay.fetchers.ashby import fetch_ashby_job
 
-        return fetch_ashby_job(target.org, target.job_id, url, client)
-    if target.ats == "greenhouse":
+        posting = fetch_ashby_job(target.org, target.job_id, url, client)
+    elif target.ats == "greenhouse":
         from assay.fetchers.greenhouse import fetch_greenhouse_job
 
-        return fetch_greenhouse_job(
+        posting = fetch_greenhouse_job(
             target.org, target.job_id, url, client, include_siblings=include_siblings
         )
-    from assay.fetchers.lever import fetch_lever_job
+    else:
+        from assay.fetchers.lever import fetch_lever_job
 
-    return fetch_lever_job(
-        target.org,
-        target.job_id,
-        url,
-        client,
-        is_eu=target.is_eu,
-        include_siblings=include_siblings,
-    )
+        posting = fetch_lever_job(
+            target.org,
+            target.job_id,
+            url,
+            client,
+            is_eu=target.is_eu,
+            include_siblings=include_siblings,
+        )
+
+    if not posting.description_text.strip():
+        raise ValueError(f"{target.ats.title()} API returned an empty job description.")
+    return posting

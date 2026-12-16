@@ -14,19 +14,54 @@ from assay.models import (
     SignalFlag,
 )
 
-# Matches salary ranges such as:
-#   $180,000 - $240,000 | $160k–$210k | £90,000 - £120,000 | €85k to €115k
+# Supported currency prefixes/codes mapped to ISO 4217 codes (single source of truth).
+_SYM_TO_CURRENCY = {
+    "$": "USD",
+    "US$": "USD",
+    "USD": "USD",
+    "USD$": "USD",
+    "CA$": "CAD",
+    "CAD": "CAD",
+    "CAD$": "CAD",
+    "A$": "AUD",
+    "AU$": "AUD",
+    "AUD": "AUD",
+    "AUD$": "AUD",
+    "£": "GBP",
+    "GBP": "GBP",
+    "€": "EUR",
+    "EUR": "EUR",
+}
+_DOLLAR_CURRENCIES = {"USD", "CAD", "AUD"}
+# Unsupported dollar-prefixed codes matched so finditer consumes them instead of re-matching at "$"
+_UNSUPPORTED_DOLLAR_CODES = ("NZD", "SGD", "HKD", "NZ", "SG", "HK")
+
+_CODE_PATTERNS = "|".join(
+    [
+        *(f"{c}\\s*\\$?" for c in ("CAD", "AUD", "USD", "NZD", "SGD", "HKD")),
+        *(f"{p}\\$" for p in ("CA", "AU", "US", "NZ", "SG", "HK", "A")),
+        r"GBP\s*",
+        r"EUR\s*",
+        r"[$£€]",
+    ]
+)
+_CURRENCY_TOKEN = rf"(?<![A-Za-z])(?:{_CODE_PATTERNS})"
 _COMP_RANGE_RE = re.compile(
-    r"(?P<sym>[$£€]|USD\s*|GBP\s*|EUR\s*)"
+    rf"(?P<sym>{_CURRENCY_TOKEN})"
     r"(?P<min>\d{2,3}(?:,\d{3})+|\d{2,3}\s*[kK])"
     r"\s*(?:-|–|—|to)\s*"
-    r"(?P<sym2>[$£€]|USD\s*|GBP\s*|EUR\s*)?"
+    rf"(?P<sym2>{_CURRENCY_TOKEN})?"
     r"(?P<max>\d{2,3}(?:,\d{3})+|\d{2,3}\s*[kK])"
     r"(?:\s*(?P<unit>per\s+year|annually|/yr|/year|per\s+hour|/hr|/hour))?",
     re.IGNORECASE,
 )
 
-_SYM_TO_CURRENCY = {"$": "USD", "£": "GBP", "€": "EUR"}
+
+def _normalize_currency_token(raw: str) -> str | None:
+    compact = re.sub(r"\s+", "", raw).upper()
+    if any(compact.startswith(code) for code in _UNSUPPORTED_DOLLAR_CODES):
+        return None
+    return _SYM_TO_CURRENCY.get(compact)
 
 _ONSITE_PATTERNS = [
     re.compile(r"\b(?:4|5)\s+days?\s+(?:a|per)\s+week\s+in[\s-]office\b", re.IGNORECASE),
@@ -75,8 +110,18 @@ def _parse_money_token(token: str) -> float:
 def extract_comp_from_text(text: str) -> CompBand | None:
     """Extract a realistic salary range from unstructured JD text."""
     for match in _COMP_RANGE_RE.finditer(text):
-        sym_raw = match.group("sym").strip().upper()
-        currency = _SYM_TO_CURRENCY.get(sym_raw, sym_raw if len(sym_raw) == 3 else "USD")
+        currency = _normalize_currency_token(match.group("sym"))
+        if not currency:
+            continue
+
+        sym2_raw = (match.group("sym2") or "").strip()
+        if sym2_raw:
+            currency2 = _normalize_currency_token(sym2_raw)
+            if not currency2:
+                continue
+            # Allow shorthand bare "$" on the max bound when min bound is a dollar currency (e.g. CA$100k - $120k)
+            if currency2 != currency and not (sym2_raw == "$" and currency in _DOLLAR_CURRENCIES):
+                continue
         try:
             mn = _parse_money_token(match.group("min"))
             mx = _parse_money_token(match.group("max"))

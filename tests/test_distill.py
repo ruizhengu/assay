@@ -67,3 +67,16 @@ def test_distill_enforces_hard_max_chars_cap() -> None:
     res = distill_jd(long_jd, max_chars=800)
     assert res.distilled_chars <= 800
     assert "$185,000 - $220,000" in res.text
+
+
+def test_distill_preserves_heading_free_jd_within_budget() -> None:
+    plain_jd = (
+        ("We build reliable agent evaluation pipelines for enterprise teams. " * 15)
+        + "\nRequired skills: Python, LangGraph, FastAPI, PostgreSQL, and pytest.\n"
+        + "Compensation is £115,000 - £135,000 per year.\n\n"
+        + "## Equal Opportunity Employer\nWe are an equal opportunity employer.\n"
+    )
+    assert len(plain_jd) > 1000
+    res = distill_jd(plain_jd, max_chars=4000)
+    assert "LangGraph, FastAPI, PostgreSQL" in res.text
+    assert "£115,000 - £135,000" in res.text

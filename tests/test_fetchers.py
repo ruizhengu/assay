@@ -319,3 +319,37 @@ def test_fetch_stdin(monkeypatch) -> None:
     job = fetch_job("-")
     assert job.source_ats == "stdin"
     assert job.title == "Product Engineer"
+
+
+@respx.mock
+def test_empty_ats_payload_falls_back_to_html_with_warning() -> None:
+    url = "https://job-boards.greenhouse.io/emptyco/jobs/55555"
+    respx.get("https://boards-api.greenhouse.io/v1/boards/emptyco/jobs/55555").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    respx.get(url).mock(
+        return_value=httpx.Response(
+            200,
+            text=(
+                "<html><body><main><h1>Staff Engineer</h1>"
+                "<p>Own Python backend systems, Postgres performance, and API reliability for enterprise teams. "
+                "Salary: $190,000 - $230,000 per year.</p></main></body></html>"
+            ),
+        )
+    )
+
+    with httpx.Client() as client:
+        job = fetch_job(url, client=client)
+
+    assert job.source_ats == "html"
+    assert job.title == "Staff Engineer"
+    assert any("Greenhouse API unavailable" in w for w in job.fetch_warnings)
+
+
+def test_normalize_interval_preserves_unknown_for_unsupported_units() -> None:
+    from assay.fetchers._utils import normalize_interval
+
+    assert normalize_interval("WEEK") == "unknown"
+    assert normalize_interval("unknown") == "unknown"
+    assert normalize_interval("YEAR") == "yearly"
+    assert normalize_interval("per-hour") == "hourly"

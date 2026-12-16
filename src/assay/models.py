@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 
 class CompBand(BaseModel):
@@ -179,16 +179,24 @@ class SlopAudit(BaseModel):
 
 
 class LLMAnalysisPayload(BaseModel):
-    verdict: Literal["GO", "MAYBE", "SKIP"] = "MAYBE"
-    confidence: Literal["high", "medium", "low"] = "medium"
-    tldr: str = ""
-    role_reality: str = ""
+    verdict: Literal["GO", "MAYBE", "SKIP"]
+    confidence: Literal["high", "medium", "low"]
+    tldr: str
+    role_reality: str
     comp_and_stage: str = ""
     red_flags: list[RedFlagItem] = Field(default_factory=list)
     dealbreaker_hits: list[str] = Field(default_factory=list)
     fit_matrix: list[FitRow] = Field(default_factory=list)
     talking_points: list[TalkingPoint] = Field(default_factory=list)
     recruiter_questions: list[str] = Field(default_factory=list)
+
+    @field_validator("tldr", "role_reality")
+    @classmethod
+    def _require_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("must be non-empty")
+        return cleaned
 
 
 class DiligenceReport(BaseModel):

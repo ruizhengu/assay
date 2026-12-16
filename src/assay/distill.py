@@ -147,9 +147,11 @@ def distill_jd(description_text: str, *, max_chars: int = 4000) -> DistilledJD:
         body, para_rescued = _filter_boilerplate_paragraphs(lines)
         rescued_lines.extend(para_rescued)
 
-        # Trim verbose top-of-JD company intro paragraphs so role scope fits comfortably
-        is_intro = idx == 0 and (
-            heading is None or re.search(r"\b(about\s+us|who\s+we\s+are|our\s+mission|company)\b", heading, re.IGNORECASE)
+        # Trim verbose explicitly-headed company intros; never truncate unheaded role text
+        is_intro = bool(
+            idx == 0
+            and heading
+            and re.search(r"\b(about\s+us|who\s+we\s+are|our\s+mission|company)\b", heading, re.IGNORECASE)
         )
         if is_intro and len(body) > 600:
             body = body[:600].rsplit(" ", 1)[0].rstrip() + "…"

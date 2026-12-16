@@ -102,6 +102,13 @@ def _compact_json(obj: Any) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
 
 
+def _serialize_cv_evidence(profile: CVProfile) -> dict[str, Any]:
+    return {
+        "experience": [e.model_dump(mode="json", exclude_none=True) for e in profile.experience],
+        "projects": [p.model_dump(mode="json", exclude_none=True) for p in profile.projects],
+    }
+
+
 def _build_user_prompt(
     job: JobPosting,
     signals: DeterministicSignals,
@@ -147,8 +154,7 @@ def _build_user_prompt(
             "work_authorization": profile.work_authorization,
             "constraints": profile.constraints.model_dump(mode="json", exclude_none=True),
             "skills": profile.skills,
-            "experience": [e.model_dump(mode="json", exclude_none=True) for e in profile.experience],
-            "projects": [p.model_dump(mode="json", exclude_none=True) for p in profile.projects],
+            **_serialize_cv_evidence(profile),
         }
         if deep:
             cv_payload["name"] = profile.name
@@ -282,9 +288,11 @@ def analyze_job(
         parsed = LLMAnalysisPayload.model_validate(raw_payload)
     except ValidationError as exc:
         repair_user = (
+            f"{user_prompt}\n\n"
+            f"## Schema Recovery\n"
             f"Your previous JSON failed schema validation:\n{exc}\n\n"
             f"Previous output:\n{json.dumps(raw_payload)[:4000]}\n\n"
-            "Return corrected JSON matching the schema strictly."
+            "Return corrected JSON analyzing the job posting and candidate above, matching the schema strictly."
         )
         raw_retry = llm.complete_json(
             system=system_prompt,
@@ -306,7 +314,13 @@ def analyze_job(
             repair_prompt = _compact_json(
                 {
                     "violations": audit.violations,
+                    "job": {
+                        "company": job.company,
+                        "title": job.title,
+                        "role_reality": parsed.role_reality,
+                    },
                     "allowed_evidence_ids": sorted(profile.evidence_ids),
+                    **_serialize_cv_evidence(profile),
                     "banned_phrases": merged_banned_phrases(profile),
                     "voice_tone": profile.voice.tone,
                     "voice_style_rules": profile.voice.style_rules,

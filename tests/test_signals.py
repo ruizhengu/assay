@@ -21,6 +21,37 @@ def test_extract_comp_supports_usd_gbp_eur_and_ignores_funding() -> None:
     assert band_usd.min_amount == 180000
     assert band_usd.max_amount == 240000
 
+    band_cad = extract_comp_from_text("Salary: CA$100,000 - $120,000 per year.")
+    assert band_cad is not None
+    assert band_cad.currency == "CAD"
+
+    band_cad_space = extract_comp_from_text("Salary: CAD $100,000 - $120,000 per year.")
+    assert band_cad_space is not None
+    assert band_cad_space.currency == "CAD"
+
+    band_aud = extract_comp_from_text("Salary: A$120,000 - $150,000 per year.")
+    assert band_aud is not None
+    assert band_aud.currency == "AUD"
+
+    # Unsupported prefixed currencies & mismatched bounds must not be misparsed as USD
+    assert extract_comp_from_text("Salary: NZ$100,000 - $120,000 per year.") is None
+    assert extract_comp_from_text("Salary: NZD $100,000 - $120,000 per year.") is None
+    assert extract_comp_from_text("Salary: CA$100,000 - £120,000 per year.") is None
+
+
+def test_cad_comp_does_not_trigger_usd_floor_dealbreaker() -> None:
+    now = datetime(2026, 12, 16, tzinfo=UTC)
+    profile = CVProfile(constraints=CandidateConstraints(min_base=130000, currency="USD"))
+    job = JobPosting(
+        company="MapleCo",
+        title="AI Engineer",
+        description_text="Salary: CAD $100,000 - $120,000 per year.",
+    )
+    signals = analyze_signals(job, profile=profile, now=now)
+    codes = {f.code for f in signals.flags}
+    assert "comp_below_floor" not in codes
+    assert "comp_currency_mismatch" in codes
+
 
 def test_comp_wide_spread_and_below_floor_dealbreaker() -> None:
     now = datetime(2026, 12, 16, tzinfo=UTC)
