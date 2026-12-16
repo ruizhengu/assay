@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  high_level_summary: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+  path_filters:
+    - "!uv.lock"
+    - "!.assay/**"
+  path_instructions:
+    - path: "src/assay/fetchers/**/*.py"
+      instructions: |
+        Verify the 3-layer graceful fallback contract (official ATS JSON APIs -> universal JSON-LD/HTML -> file/stdin):
+        - ATS API errors or unexpected payload shapes must degrade cleanly to HTML extraction with a fetch warning rather than crashing.
+        - Embedded ATS auto-upgrade in `html.py` must only inspect `?gh_jid=` params, `<iframe>` sources, and `<link rel="canonical">` (never arbitrary sidebar/footer links that could hijack the target posting).
+        - Unescape HTML entities in Greenhouse job content before Markdown conversion, and preserve HTTP timeouts on all outbound requests.
+    - path: "src/assay/llm/**/*.py"
+      instructions: |
+        Ensure API keys are read strictly from environment variables and never logged, printed, or persisted into saved reports. Verify timeouts, resource cleanup (`httpx.Client` closure), and resilient JSON extraction across Anthropic, OpenAI-compatible, and Gemini adapters.
+    - path: "src/assay/signals.py"
+      instructions: |
+        Keep signal extraction strictly deterministic and offline (injectable `now` timestamp, no network/LLM calls). Verify currency-aware compensation comparisons (never compare raw numbers across mismatched currencies), verbatim JD evidence quotes, and visa/remote trap escalation against `CVProfile.constraints`.
+    - path: "src/assay/slop.py"
+      instructions: |
+        Verify the anti-slop linter remains deterministic and grounded: every `cited_evidence_ids` entry must validate against `CVProfile.evidence_ids` (experience + projects), and word-boundary matching must catch both built-in and custom `cv.voice.banned_phrases`.
+    - path: "src/assay/profile.py"
+      instructions: |
+        Preserve 100% deterministic, offline conversion for RenderCV YAML and JSON Resume (zero LLM tokens, zero hallucinated metrics) and keep direct `--cv` auto-detection working alongside `assay init --from`.
+    - path: "src/assay/render.py"
+      instructions: |
+        Escape all untrusted remote strings (company names, job titles, JD quotes, sibling titles, URLs) with `rich.markup.escape` before interpolating into Rich markup to prevent markup injection or `MarkupError`.
+    - path: "src/assay/cli.py"
+      instructions: |
+        Keep `--json` and `--md` stdout strictly machine-readable (all spinners, warnings, and errors must go to `err_console` / stderr). Ensure `assay doctor` never prints raw API key values.
+    - path: "pyproject.toml"
+      instructions: |
+        Flag if `project.version` diverges from `src/assay/__init__.py` (`__version__`) or if unnecessary heavy dependencies are introduced that slow CLI startup.
+    - path: "tests/**/*.py"
+      instructions: |
+        Tests must stay strictly offline (using `respx` mocks or local stubs, deterministic timestamps, and `tmp_path` isolation) with no live network calls or real API keys.
+  tools:
+    ruff:
+      enabled: true
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true

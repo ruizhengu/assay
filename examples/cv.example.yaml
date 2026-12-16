@@ -1,0 +1,93 @@
+# assay CV profile — single local source of truth for fit checks & anti-slop talking points.
+# Tip: Generate this automatically from RenderCV YAML, JSON Resume, or PDF:
+#   assay init --from path/to/your_cv.yaml
+#   assay init --from path/to/resume.pdf
+
+name: Alex Rivera
+headline: Staff Product & AI Engineer building agent workflows, evaluation pipelines, and user-facing tools.
+location: London, UK
+work_authorization: UK right to work; no visa sponsorship required.
+
+constraints:
+  min_base: 100000
+  currency: GBP # USD | GBP | EUR
+  target_roles:
+    - AI Engineer
+    - Product Engineer
+    - Staff Software Engineer
+  remote_preference: hybrid # remote | hybrid | onsite | any
+  requires_visa_sponsorship: false
+  dealbreakers:
+    - 5 days in office
+    - Pure consulting or agency client work
+    - On-call rotation without dedicated ops support
+
+skills:
+  - Python
+  - TypeScript
+  - React
+  - Next.js
+  - FastAPI
+  - LangGraph
+  - RAG & agent evaluation
+  - PostgreSQL
+  - Docker
+
+experience:
+  - id: acme-ai-engineer
+    company: Acme AI
+    title: Senior AI Engineer
+    period: 2024-03 – Present
+    highlights:
+      - Built production LangGraph agent workflows with pre-execution validation against business rules.
+      - Cut LLM evaluation benchmark cost from $28 to $8 per run (~70%) via cross-provider benchmarking.
+      - Shipped full-stack React/TypeScript inspection UI so users see rule failures and repair steps directly.
+
+  - id: northstar-backend
+    company: Northstar Systems
+    title: Software Engineer
+    period: 2021-06 – 2024-02
+    highlights:
+      - Built Python test automation platform running 200+ integration suites, cutting runtime from 24h to 2h.
+      - Owned CI/CD pipelines across 50+ engineers with zero-downtime Postgres migrations.
+
+projects:
+  - id: eval-harness
+    name: OpenEval Harness
+    role: Creator
+    url: https://github.com/example/openeval
+    summary: Open-source CLI for regression-testing LLM tool-calling agents across Anthropic and OpenAI.
+    metrics:
+      - 400+ GitHub stars
+      - Catches 2.1x more multi-step failure modes than single-turn evals
+    stack:
+      - Python
+      - Pydantic
+      - pytest
+
+education:
+  - institution: University of Example
+    degree: MSc
+    area: Computer Science
+    period: 2019 – 2021
+    summary: Distinction
+
+voice:
+  tone: Direct, concrete, grounded in shipped systems and measured numbers. Zero fluff.
+  style_rules:
+    - Lead with specific shipped artifacts, numbers, and engineering tradeoffs.
+    - Keep sentences short and plainspoken; never flatter the company.
+    - Avoid em-dash chains and buzzword padding.
+  banned_phrases:
+    - passionate about
+    - thrilled to
+    - excited to apply
+    - fast-paced environment
+    - hit the ground running
+    - leverage
+    - synergy
+    - results-driven
+    - spearheaded
+    - delve
+    - cutting-edge
+    - game-changer
