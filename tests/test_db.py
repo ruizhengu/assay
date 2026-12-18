@@ -117,3 +117,51 @@ def test_compounding_patterns_story_stats_fts_and_outcomes(tmp_path: Path) -> No
 
     reloaded = db.list_debriefs(company="Faculty")
     assert reloaded[0].outcome == "passed"
+
+
+def test_unicode_company_keys_fts_exact_outcome_and_unverified_pattern_guard(tmp_path: Path) -> None:
+    from assay.models import DebriefVerification
+
+    db = AssayDB(tmp_path / "assay.db")
+
+    # #9 & #10: Unicode company names must stay distinct and searchable via FTS5
+    db.save_debrief(_sample_debrief(company="東京AI", round_type="coding", intel_stack=["東京モデル"]))
+    db.save_debrief(_sample_debrief(company="大阪Labs", round_type="coding", intel_stack=["大阪基盤"]))
+    assert len(db.list_debriefs(company="東京AI")) == 1
+    assert db.list_debriefs(company="東京AI")[0].company == "東京AI"
+    assert len(db.search_debriefs("東京モデル")) == 1
+
+    # #15: outcome update must require exact company match (Alpha must not update Alphabet)
+    db.save_debrief(_sample_debrief(company="Alphabet", round_type="coding"))
+    assert db.record_outcome("Alpha", "passed") is None
+    assert db.list_debriefs(company="Alphabet")[0].outcome == "pending"
+
+    # #13: failed verification must NOT compound patterns into active memory
+    bad_verif_debrief = _sample_debrief(
+        company="Gamma",
+        pattern_slug="hallucinated-pattern",
+    ).model_copy(
+        update={
+            "verification": DebriefVerification(
+                passed=False,
+                input_tier="timestamped_transcript",
+                violations=["quote not found"],
+            )
+        }
+    )
+    db.save_debrief(bad_verif_debrief)
+    assert "hallucinated-pattern" not in {p.slug for p in db.list_patterns()}
+
+    # #14: duplicate story_performance entries in one debrief only count once
+    dup_story = _sample_debrief(company="Delta").model_copy(
+        update={
+            "story_performance": [
+                StoryPerformanceItem(evidence_id="dup-proj", result="landed", note="First mention"),
+                StoryPerformanceItem(evidence_id="dup-proj", result="landed", note="Second mention"),
+            ]
+        }
+    )
+    db.save_debrief(dup_story)
+    dup_stat = next(s for s in db.list_story_stats() if s.evidence_id == "dup-proj")
+    assert dup_stat.total == 1
+    assert dup_stat.landed == 1

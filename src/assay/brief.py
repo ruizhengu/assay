@@ -38,7 +38,7 @@ Be ultra-scannable, concrete, and anti-slop. No motivational fluff.
 Rules:
 1. `top_traps` (max 3): pick the highest-risk recurring blind spots from `active_patterns` relevant to this round, with crisp 1-line `fix_cue` reminders.
 2. `company_context` (max 4 bullets): distill the real role scope, comp/red flags, and CV gaps from `linked_check` (if provided).
-3. `prior_round_intel` (max 5 bullets): synthesize concrete clues from `company_debriefs` (stack, team pain, next-round hints, prior critiques to correct).
+3. `prior_round_intel` (max 5 bullets): synthesize concrete clues from `company_debriefs` ONLY (stack, team pain, next-round hints, prior critiques to correct). If `related_other_company_debriefs` is present, label any reference with that other company's name and NEVER attribute its role or stack to the target company.
 4. `stories_to_deploy` (max 3): recommend ONLY real `evidence_id`s from `allowed_evidence_ids`, prioritizing high hit-rate stories that fit this company/round. If no CV is provided, return `[]`.
 5. `questions_to_ask` (3 sharp questions): target unresolved unknowns from the JD check and prior rounds.
 
@@ -61,6 +61,7 @@ class BriefContext:
     linked_check_id: str | None = None
     linked_check: DiligenceReport | None = None
     company_debriefs: list[DebriefReport] = field(default_factory=list)
+    related_debriefs: list[DebriefReport] = field(default_factory=list)
     active_patterns: list[StoredPattern] = field(default_factory=list)
     story_stats: list[StoryStatSummary] = field(default_factory=list)
     profile: CVProfile | None = None
@@ -79,6 +80,22 @@ def _rank_patterns_for_round(patterns: list[StoredPattern], round_type: RoundTyp
     )
 
 
+def _select_debrief_inputs(
+    ctx: BriefContext,
+    *,
+    max_company: int,
+) -> tuple[list[DebriefReport], list[DebriefReport], str | None, list[str]]:
+    used_company = ctx.company_debriefs[:max_company]
+    used_related = ctx.related_debriefs[:2] if not used_company else []
+    role_title = (
+        ctx.linked_check.job.title
+        if ctx.linked_check is not None
+        else (used_company[0].role_title if used_company else None)
+    )
+    used_ids = [d.id for d in (*used_company, *used_related) if d.id]
+    return used_company, used_related, role_title, used_ids
+
+
 def build_deterministic_brief(ctx: BriefContext) -> PreCallBrief:
     """Assemble an instant offline 60-second pre-call brief directly from SQLite memory."""
     ranked_patterns = _rank_patterns_for_round(ctx.active_patterns, ctx.round_type)
@@ -87,10 +104,12 @@ def build_deterministic_brief(ctx: BriefContext) -> PreCallBrief:
         for p in ranked_patterns[:3]
     ]
 
+    used_company_debriefs, used_related_debriefs, role_title, used_ids = _select_debrief_inputs(
+        ctx, max_company=3
+    )
+
     company_ctx: list[str] = []
-    role_title: str | None = None
     if ctx.linked_check is not None:
-        role_title = ctx.linked_check.job.title
         comp = ctx.linked_check.job.comp.display() if ctx.linked_check.job.comp else "Not disclosed"
         company_ctx.append(
             f"Pre-apply check: [{ctx.linked_check.verdict}] {ctx.linked_check.job.title} (Comp: {comp})."
@@ -102,11 +121,9 @@ def build_deterministic_brief(ctx: BriefContext) -> PreCallBrief:
         for row in ctx.linked_check.fit_matrix:
             if row.status in {"gap", "partial"}:
                 company_ctx.append(f"CV {row.status.upper()}: {row.requirement} — {row.evidence}")
-    elif ctx.company_debriefs and ctx.company_debriefs[0].role_title:
-        role_title = ctx.company_debriefs[0].role_title
 
     intel_lines: list[str] = []
-    for d in ctx.company_debriefs[:3]:
+    for d in used_company_debriefs:
         intel_lines.append(
             f"Prior {d.round_type} ({d.verdict}, {d.pass_odds_low}–{d.pass_odds_high}%): {d.committee_summary}"
         )
@@ -117,15 +134,20 @@ def build_deterministic_brief(ctx: BriefContext) -> PreCallBrief:
         for item in d.interviewer_intel.next_round_clues[:2]:
             intel_lines.append(f"Next-round clue: {item}")
 
+    for rel in used_related_debriefs:
+        intel_lines.append(
+            f"Related mention in {rel.company} ({rel.round_type}): {rel.committee_summary}"
+        )
+
     stories: list[BriefStory] = []
     valid_ids = ctx.profile.evidence_ids if ctx.profile else set()
     for st in sorted(ctx.story_stats, key=lambda s: (s.hit_rate, s.total), reverse=True):
-        if valid_ids and st.evidence_id not in valid_ids:
+        if st.evidence_id not in valid_ids:
             continue
         stories.append(
             BriefStory(
                 evidence_id=st.evidence_id,
-                angle=f"Hit-rate {int(st.hit_rate * 100)}% ({st.landed}L/{st.mixed}M/{st.flat}F)",
+                angle=f"Hit-rate {st.hit_rate:.0%} ({st.landed}L/{st.mixed}M/{st.flat}F)",
                 why_now="Proven high-signal story from prior debriefs.",
             )
         )
@@ -154,7 +176,7 @@ def build_deterministic_brief(ctx: BriefContext) -> PreCallBrief:
         stories_to_deploy=stories,
         questions_to_ask=questions,
         source_check_id=ctx.linked_check_id,
-        source_debrief_ids=[d.id for d in ctx.company_debriefs if d.id],
+        source_debrief_ids=used_ids,
     )
 
 
@@ -167,6 +189,10 @@ def generate_brief(
     """Generate a tailored 60-second pre-call brief (deterministic when llm is None)."""
     if llm is None:
         return build_deterministic_brief(ctx)
+
+    used_company_debriefs, used_related_debriefs, role_title, used_ids = _select_debrief_inputs(
+        ctx, max_company=4
+    )
 
     payload_ctx: dict[str, Any] = {
         "company": ctx.company,
@@ -193,9 +219,10 @@ def generate_brief(
             "red_flags": [{"title": r.title, "detail": r.detail} for r in ctx.linked_check.red_flags[:4]],
             "fit_matrix": [r.model_dump(mode="json") for r in ctx.linked_check.fit_matrix[:5]],
         }
-    if ctx.company_debriefs:
+    if used_company_debriefs:
         payload_ctx["company_debriefs"] = [
             {
+                "company": d.company,
                 "round_type": d.round_type,
                 "verdict": d.verdict,
                 "outcome": d.outcome,
@@ -203,7 +230,16 @@ def generate_brief(
                 "critiques": [c.point for c in d.critiques[:4]],
                 "interviewer_intel": d.interviewer_intel.model_dump(mode="json"),
             }
-            for d in ctx.company_debriefs[:4]
+            for d in used_company_debriefs
+        ]
+    if used_related_debriefs:
+        payload_ctx["related_other_company_debriefs"] = [
+            {
+                "company": d.company,
+                "round_type": d.round_type,
+                "summary": d.committee_summary,
+            }
+            for d in used_related_debriefs
         ]
     if ctx.profile is not None:
         payload_ctx["allowed_evidence_ids"] = sorted(ctx.profile.evidence_ids)
@@ -239,12 +275,6 @@ def generate_brief(
     valid_ids = ctx.profile.evidence_ids if ctx.profile else set()
     stories = [s for s in parsed.stories_to_deploy if s.evidence_id in valid_ids]
 
-    role_title = (
-        ctx.linked_check.job.title
-        if ctx.linked_check is not None
-        else (ctx.company_debriefs[0].role_title if ctx.company_debriefs else None)
-    )
-
     return PreCallBrief(
         company=ctx.company,
         role_title=role_title,
@@ -257,7 +287,7 @@ def generate_brief(
         stories_to_deploy=stories[:3],
         questions_to_ask=parsed.questions_to_ask[:3],
         source_check_id=ctx.linked_check_id,
-        source_debrief_ids=[d.id for d in ctx.company_debriefs if d.id],
+        source_debrief_ids=used_ids,
         provider_used=llm.provider,
         model_used=llm.model,
     )

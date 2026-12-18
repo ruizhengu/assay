@@ -13,14 +13,15 @@ from assay.models import (
 from assay.transcript import parse_timestamp_seconds
 
 _NORM_WS_RE = re.compile(r"\s+")
-_PUNCT_RE = re.compile(r"[^\w\s]")
+# Strip only outer sentence/quote punctuation so operators (<, >, =, +, -, $, %, /) stay intact
+_EDGE_PUNCT = ".,;:!?\"'()[]{}… \t\r\n"
 
 
 def _normalize_for_match(text: str) -> str:
     s = text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
     s = s.replace("…", " ").replace("...", " ")
-    s = _PUNCT_RE.sub(" ", s.lower())
-    return _NORM_WS_RE.sub(" ", s).strip()
+    s = _NORM_WS_RE.sub(" ", s.lower()).strip(_EDGE_PUNCT)
+    return s
 
 
 def _quote_matches_text(quote: str, corpus_norm: str) -> bool:
@@ -41,12 +42,18 @@ def _timestamp_matches_quote(
     cited_sec = parse_timestamp_seconds(timestamp_str)
     if cited_sec is None:
         return False
-    for turn in ingested.turns:
-        if turn.timestamp_sec is None:
-            continue
-        if abs(turn.timestamp_sec - cited_sec) <= tolerance_sec:
-            if _quote_matches_text(quote, _normalize_for_match(turn.text)):
-                return True
+    # Check both original cue-level timestamps (preserving every cue's exact ts) and merged turns
+    source_turns = ingested.raw_turns or ingested.turns
+    near_turns = [
+        t for t in source_turns if t.timestamp_sec is not None and abs(t.timestamp_sec - cited_sec) <= tolerance_sec
+    ]
+    if any(_quote_matches_text(quote, _normalize_for_match(t.text)) for t in near_turns):
+        return True
+    # Also allow a quote spanning two consecutive cues within the tolerance window
+    if len(near_turns) >= 2:
+        combined = _normalize_for_match(" ".join(t.text for t in near_turns))
+        if _quote_matches_text(quote, combined):
+            return True
     return False
 
 

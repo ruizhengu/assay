@@ -85,3 +85,26 @@ def test_ingest_wispr_flow_recap_detected_as_tier3_with_caveat() -> None:
     assert ingested.confidence_caveat is not None
     assert "recap" in ingested.confidence_caveat.lower()
     assert "Archways" in ingested.compacted_text
+
+
+def test_plain_dialogue_preserves_angle_brackets_and_oversized_first_turn() -> None:
+    # #21: preserve literal code like x < 5 and vector<int> in plain dialogue
+    raw = (
+        "Interviewer: How did you guard the loop?\n"
+        "Me: I checked x < 5 and stored results in vector<int>.\n"
+        "Interviewer: Any overflow risk?\n"
+        "Me: No, bounded by capacity.\n"
+    )
+    ingested = ingest_interview_input(raw, source_label="plain.txt")
+    assert "x < 5" in ingested.compacted_text
+    assert "vector<int>" in ingested.compacted_text
+
+    # #23: oversized first turn must not produce empty compacted_text
+    huge = (
+        f"Interviewer: {'a' * 25000}\n"
+        "Me: Short reply.\n"
+        "Interviewer: Follow up.\n"
+    )
+    ing_huge = ingest_interview_input(huge, source_label="huge.txt", max_chars=500)
+    assert len(ing_huge.compacted_text) > 0
+    assert len(ing_huge.compacted_text) <= 500

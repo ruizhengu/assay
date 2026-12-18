@@ -45,14 +45,18 @@ def save_report(report: DiligenceReport, checks_dir: Path) -> SavedCheck:
 
 
 def _write_unique_markdown(directory: Path, base_name: str, content: str) -> Path:
+    """Atomically create a unique Markdown file using exclusive open ('x') to prevent races."""
     directory.mkdir(parents=True, exist_ok=True)
-    md_path = directory / f"{base_name}.md"
-    counter = 2
-    while md_path.exists():
-        md_path = directory / f"{base_name}-{counter}.md"
-        counter += 1
-    md_path.write_text(content, encoding="utf-8")
-    return md_path
+    counter = 1
+    while True:
+        name = f"{base_name}.md" if counter == 1 else f"{base_name}-{counter}.md"
+        md_path = directory / name
+        try:
+            with md_path.open("x", encoding="utf-8") as fh:
+                fh.write(content)
+            return md_path
+        except FileExistsError:
+            counter += 1
 
 
 def save_debrief_markdown(report: DebriefReport, debriefs_dir: Path) -> Path:

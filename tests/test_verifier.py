@@ -163,3 +163,48 @@ def test_tier3_wispr_flow_recap_rejects_fabricated_timestamps_and_allows_unquote
     verif = verify_debrief(fake_ts, ingested)
     assert verif.passed is False
     assert "has no timestamps" in "\n".join(verif.violations)
+
+
+def test_verifier_preserves_meaningful_operators_and_merged_cue_timestamps() -> None:
+    # 1. Punctuation/operator preservation (#24)
+    plain = (
+        "Interviewer: What did you return in the comparator?\n"
+        "Me: Return x < y.\n"
+        "Interviewer: Why?\n"
+        "Me: Because ascending sort needs strict less-than.\n"
+    )
+    ing_plain = ingest_interview_input(plain, source_label="plain.txt")
+    ok_payload = _base_payload(
+        strengths=[CitedObservation(point="Correct comparator", evidence_quote="Return x < y.", timestamp=None)],
+        critiques=[],
+        story_performance=[],
+    )
+    bad_payload = _base_payload(
+        strengths=[CitedObservation(point="Inverted comparator", evidence_quote="Return x > y.", timestamp=None)],
+        critiques=[],
+        story_performance=[],
+    )
+    assert verify_debrief(ok_payload, ing_plain).passed is True
+    assert verify_debrief(bad_payload, ing_plain).passed is False
+
+    # 2. Merged same-speaker cues at 00:00 and 00:40 must preserve 00:40 provenance (#22)
+    vtt_two_cues = (
+        "WEBVTT\n\n"
+        "00:00:00.000 --> 00:00:05.000\n"
+        "<v Ruizhen>First we set up the database schema.</v>\n\n"
+        "00:00:40.000 --> 00:00:45.000\n"
+        "<v Ruizhen>Then we tuned the Postgres index for p99 latency.</v>\n"
+    )
+    ing_vtt = ingest_interview_input(vtt_two_cues, source_label="call.vtt")
+    ts_payload = _base_payload(
+        strengths=[
+            CitedObservation(
+                point="Index tuning",
+                evidence_quote="tuned the Postgres index for p99 latency",
+                timestamp="00:40",
+            )
+        ],
+        critiques=[],
+        story_performance=[],
+    )
+    assert verify_debrief(ts_payload, ing_vtt).passed is True

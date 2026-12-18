@@ -247,6 +247,7 @@ class IngestedTranscript(BaseModel):
     input_tier: InputTier
     source_label: str
     turns: list[TranscriptTurn] = Field(default_factory=list)
+    raw_turns: list[TranscriptTurn] = Field(default_factory=list)
     compacted_text: str
     original_chars: int
     compacted_chars: int

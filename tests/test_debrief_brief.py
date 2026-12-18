@@ -205,6 +205,72 @@ def test_brief_synthesizes_check_debrief_and_patterns_offline_and_llm(tmp_path: 
     )
     assert no_cv_brief.stories_to_deploy == []
 
+    # #2, #3, #4, #7: offline empty-CV story allowlist, 0.58->58% rounding, source_debrief_ids subset, cross-company isolation
+    from assay.models import StoryStatSummary
+
+    offline_no_cv = generate_brief(
+        BriefContext(
+            company="Acme",
+            round_type="coding",
+            story_stats=[StoryStatSummary(evidence_id="old-story", total=100, landed=58, mixed=0, flat=42)],
+            profile=None,
+        ),
+        llm=None,
+    )
+    assert offline_no_cv.stories_to_deploy == []
+
+    offline_with_cv = generate_brief(
+        BriefContext(
+            company="Acme",
+            round_type="coding",
+            story_stats=[StoryStatSummary(evidence_id="synthesized-ai", total=100, landed=58, mixed=0, flat=42)],
+            profile=profile,
+        ),
+        llm=None,
+    )
+    assert "58%" in offline_with_cv.stories_to_deploy[0].angle
+
+    # #4 & #7: source_debrief_ids reflects only used subset; related other-company debriefs do not hijack role_title
+    beta_debrief = deb.model_copy(
+        update={
+            "id": "deb_beta_1",
+            "company": "BetaCorp",
+            "role_title": "Staff Backend Engineer",
+            "committee_summary": "Mentioned Acme competitor during design.",
+        }
+    )
+    five_acme = [
+        deb.model_copy(update={"id": f"deb_acme_{i}", "company": "Acme"}) for i in range(5)
+    ]
+    bounded_brief = generate_brief(
+        BriefContext(company="Acme", round_type="coding", company_debriefs=five_acme),
+        llm=None,
+    )
+    assert len(bounded_brief.source_debrief_ids) == 3
+
+    cross_brief = generate_brief(
+        BriefContext(company="Acme", round_type="coding", related_debriefs=[beta_debrief]),
+        llm=None,
+    )
+    assert cross_brief.role_title is None
+    assert any("BetaCorp" in line for line in cross_brief.prior_round_intel)
+
+    # #17, #18, #19: multiline rubric note stays single-line, honest Markdown headings
+    from assay.models import RubricItem
+    from assay.render import render_debrief_markdown
+
+    multiline_deb = deb.model_copy(
+        update={
+            "rubric_scores": [
+                RubricItem(dimension="Debugging", rating="mixed", note="Good recovery\nNeeded one hint")
+            ]
+        }
+    )
+    md_out = render_debrief_markdown(multiline_deb)
+    assert "| Debugging | **MIXED** | Good recovery Needed one hint |" in md_out
+    assert "## Verified Strengths" not in md_out
+    assert "## Detected Patterns" in md_out
+
 
 def test_v02_core_modules_have_no_cli_or_rich_imports() -> None:
     """Enforce UI-agnostic engine seam so FastAPI can wrap v0.2 directly in v0.3."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Annotated, cast, get_args
@@ -189,8 +190,13 @@ def check(
     saved = None
     if not no_save:
         saved = save_report(report, paths.checks_dir)
-        db = AssayDB(paths.db_path)
-        db.upsert_check(saved.json_path.stem, report, source_path=str(saved.json_path))
+        try:
+            db = AssayDB(paths.db_path)
+            db.upsert_check(saved.json_path.stem, report, source_path=str(saved.json_path))
+        except (OSError, sqlite3.Error) as exc:
+            err_console.print(
+                f"[yellow]Warning: saved check files, but SQLite index update failed:[/] {escape(str(exc))}"
+            )
 
     if out is not None:
         out_path = out.expanduser().resolve()
@@ -576,7 +582,13 @@ def debrief(
     if not no_save:
         debrief_id = db.save_debrief(report)
         report = report.model_copy(update={"id": debrief_id})
-        saved_md = save_debrief_markdown(report, paths.debriefs_dir)
+        try:
+            saved_md = save_debrief_markdown(report, paths.debriefs_dir)
+        except OSError as exc:
+            err_console.print(
+                f"[yellow]Warning: debrief committed to DB ({escape(debrief_id)}), "
+                f"but Markdown export failed:[/] {escape(str(exc))}"
+            )
 
     if as_json:
         typer.echo(report.model_dump_json(indent=2))
@@ -645,9 +657,9 @@ def brief(
     db.sync_legacy_checks(paths.checks_dir)
     linked = db.find_latest_check(company)
     company_debriefs = db.list_debriefs(company=company, limit=5)
+    related_debriefs: list = []
     if not company_debriefs:
-        # Cross-company FTS5 recall if no direct debrief exists for this company yet
-        company_debriefs = db.search_debriefs(company, limit=3)
+        related_debriefs = db.search_debriefs(company, limit=3)
 
     ctx = BriefContext(
         company=company,
@@ -656,6 +668,7 @@ def brief(
         linked_check_id=linked[0] if linked else None,
         linked_check=linked[1] if linked else None,
         company_debriefs=company_debriefs,
+        related_debriefs=related_debriefs,
         active_patterns=db.list_patterns(active_only=True, limit=10),
         story_stats=db.list_story_stats(),
         profile=profile,
@@ -731,7 +744,7 @@ def patterns(
         st_table.add_column("Hit Rate", justify="right", width=9, no_wrap=True)
         st_table.add_column("Landed / Mixed / Flat", justify="center", width=22, no_wrap=True)
         for st in stories:
-            pct = f"{int(st.hit_rate * 100)}%"
+            pct = f"{st.hit_rate:.0%}"
             style = "green" if st.hit_rate >= 0.7 else ("yellow" if st.hit_rate >= 0.4 else "red")
             st_table.add_row(
                 escape(st.evidence_id),
@@ -766,6 +779,7 @@ def outcome(
         )
         raise typer.Exit(code=1)
     typed_outcome = cast(OutcomeStatus, norm)
+    parsed_round = _parse_round_option(round_type, allow_auto=False)
 
     paths = resolve_paths()
     db = AssayDB(paths.db_path)
@@ -773,7 +787,7 @@ def outcome(
         company,
         typed_outcome,
         debrief_id=debrief_id,
-        round_type=round_type.strip().lower() if round_type else None,
+        round_type=parsed_round,
         note=note,
     )
     if updated is None:

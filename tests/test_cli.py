@@ -181,3 +181,7 @@ def test_cli_v02_compounding_loop_debrief_patterns_brief_outcome(tmp_path: Path,
     res_out = runner.invoke(app, ["outcome", "Archways", "passed", "--note", "Moved to final round"])
     assert res_out.exit_code == 0
     assert "PASSED" in res_out.output
+
+    # #8: blank --round must fail validation instead of silently updating latest debrief
+    res_bad_round = runner.invoke(app, ["outcome", "Archways", "rejected", "--round", " "])
+    assert res_bad_round.exit_code == 1

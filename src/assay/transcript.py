@@ -13,7 +13,10 @@ _CUE_TIME_RE = re.compile(
     re.MULTILINE,
 )
 _VTT_VOICE_TAG_RE = re.compile(r"<v(?:\.[^>\s]+)?\s+([^>]+)>(.*?)(?:</v>)?$", re.IGNORECASE)
-_HTML_TAG_RE = re.compile(r"</?[^>]+>")
+_SUBTITLE_TAG_RE = re.compile(
+    r"</?(?:v(?:\.[^>\s]+)?(?:\s+[^>]*)?|c(?:\.[^>\s]+)?|i|b|u|ruby|rt|lang(?:\s+[^>]*)?|font(?:\s+[^>]*)?)>",
+    re.IGNORECASE,
+)
 
 # Inline timestamped formats:
 #   "[00:12:34] Callum: text" | "12:34 - Callum: text" | "Callum (12:34): text" | "Callum [00:12:34] text"
@@ -67,8 +70,14 @@ def format_timestamp(seconds: int) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def _clean_text(text: str) -> str:
-    return re.sub(r"\s+", " ", _HTML_TAG_RE.sub("", text)).strip()
+def _clean_plain_text(text: str) -> str:
+    """Normalize whitespace while preserving literal code/operators like x < 5 or vector<int>."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _clean_subtitle_text(text: str) -> str:
+    """Strip only recognized WebVTT/SRT styling tags while keeping code/comparison operators intact."""
+    return _clean_plain_text(_SUBTITLE_TAG_RE.sub("", text))
 
 
 def _parse_vtt_or_srt(raw_text: str) -> list[TranscriptTurn]:
@@ -97,9 +106,9 @@ def _parse_vtt_or_srt(raw_text: str) -> list[TranscriptTurn]:
         text = joined
         if vm := _VTT_VOICE_TAG_RE.match(joined):
             speaker = vm.group(1).strip()
-            text = _clean_text(vm.group(2))
+            text = _clean_subtitle_text(vm.group(2))
         else:
-            cleaned = _clean_text(joined)
+            cleaned = _clean_subtitle_text(joined)
             if pm := _PLAIN_TURN_RE.match(cleaned):
                 cand = pm.group("speaker").strip()
                 if cand.lower() not in _NON_SPEAKER_PREFIXES:
@@ -130,7 +139,7 @@ def _parse_inline_timestamped(raw_text: str) -> list[TranscriptTurn]:
         if m:
             sec = parse_timestamp_seconds(m.group("ts"))
             speaker = (m.group("speaker") or "").strip() or None
-            text = _clean_text(m.group("text"))
+            text = _clean_plain_text(m.group("text"))
             if text:
                 turns.append(
                     TranscriptTurn(
@@ -142,7 +151,7 @@ def _parse_inline_timestamped(raw_text: str) -> list[TranscriptTurn]:
                 )
         elif turns:
             # Continuation line belonging to the current turn
-            turns[-1].text = f"{turns[-1].text} {_clean_text(line)}".strip()
+            turns[-1].text = f"{turns[-1].text} {_clean_plain_text(line)}".strip()
     return turns
 
 
@@ -155,16 +164,16 @@ def _parse_plain_dialogue(raw_text: str) -> list[TranscriptTurn]:
         m = _PLAIN_TURN_RE.match(line)
         if m and m.group("speaker").strip().lower() not in _NON_SPEAKER_PREFIXES:
             speaker = m.group("speaker").strip()
-            text = _clean_text(m.group("text"))
+            text = _clean_plain_text(m.group("text"))
             if text:
                 turns.append(TranscriptTurn(speaker=speaker, text=text))
         elif turns:
-            turns[-1].text = f"{turns[-1].text} {_clean_text(line)}".strip()
+            turns[-1].text = f"{turns[-1].text} {_clean_plain_text(line)}".strip()
     return turns
 
 
-def _merge_consecutive_turns(turns: list[TranscriptTurn], max_gap_sec: int = 45) -> list[TranscriptTurn]:
-    """Merge consecutive turns from the same speaker to cut token bloat by ~45-60%."""
+def _merge_consecutive_turns(turns: list[TranscriptTurn], max_gap_sec: int = 25) -> list[TranscriptTurn]:
+    """Merge rapid consecutive turns from the same speaker within the verifier's ±30s window."""
     if not turns:
         return []
     merged: list[TranscriptTurn] = [turns[0].model_copy()]
@@ -224,10 +233,16 @@ def _render_turns(turns: list[TranscriptTurn], *, max_chars: int = 24000) -> str
             tag = f"{turn.speaker} (Candidate)" if turn.is_candidate else turn.speaker
             prefix_parts.append(f"{tag}:")
         line = f"{' '.join(prefix_parts)} {turn.text}".strip() if prefix_parts else turn.text
-        if total + len(line) + 1 > max_chars:
+        sep = 1 if lines else 0
+        remaining = max_chars - total - sep
+        if remaining <= 0:
+            break
+        if len(line) > remaining:
+            if not lines:
+                lines.append(line[:remaining].rstrip())
             break
         lines.append(line)
-        total += len(line) + 1
+        total += len(line) + sep
     return "\n".join(lines)
 
 
@@ -253,13 +268,16 @@ def ingest_interview_input(
 
     tier: InputTier
     turns: list[TranscriptTurn] = []
+    raw_turns: list[TranscriptTurn] = []
     confidence_caveat: str | None = None
 
     if len(vtt_turns) >= 2:
         tier = "timestamped_transcript"
+        raw_turns = vtt_turns
         turns = _merge_consecutive_turns(vtt_turns)
     elif len(inline_turns) >= 2:
         tier = "timestamped_transcript"
+        raw_turns = inline_turns
         turns = _merge_consecutive_turns(inline_turns)
     else:
         # 2. Tier 2 — Plain multi-speaker dialogue transcript (without timestamps)
@@ -267,12 +285,14 @@ def ingest_interview_input(
         distinct_speakers = list(dict.fromkeys(t.speaker for t in plain_turns if t.speaker))
         if len(plain_turns) >= 3 and len(distinct_speakers) >= 2:
             tier = "plain_transcript"
+            raw_turns = plain_turns
             turns = _merge_consecutive_turns(plain_turns)
         else:
             # 3. Tier 3 — Wispr Flow voice brain dump, AI summary, rough notes, or rejection email
             tier = "recap_or_summary"
             confidence_caveat = _RECAP_CAVEAT
             turns = [TranscriptTurn(text=cleaned_raw)]
+            raw_turns = turns
 
     detected_speakers = list(dict.fromkeys(t.speaker for t in turns if t.speaker))
     candidate_speaker = _identify_candidate_speaker(
@@ -281,7 +301,7 @@ def ingest_interview_input(
         me_speaker=me_speaker,
     )
     if candidate_speaker:
-        for turn in turns:
+        for turn in (*turns, *raw_turns):
             if turn.speaker:
                 turn.is_candidate = turn.speaker == candidate_speaker
 
@@ -294,6 +314,7 @@ def ingest_interview_input(
         input_tier=tier,
         source_label=source_label,
         turns=turns,
+        raw_turns=raw_turns,
         compacted_text=compacted,
         original_chars=original_chars,
         compacted_chars=len(compacted),

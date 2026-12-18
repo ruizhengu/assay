@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from assay.models import (
     DebriefReport,
@@ -16,15 +19,27 @@ from assay.models import (
     OutcomeStatus,
     PatternCategory,
     StoredPattern,
+    StoryPerformanceItem,
     StoryStatSummary,
 )
 
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_SCHEMA_VERSION = 1
+
+_ASCII_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_UNICODE_SEP_RE = re.compile(r"[^\w]+", re.UNICODE)
 
 
 def slugify_key(text: str, max_len: int = 48) -> str:
-    slug = _SLUG_RE.sub("-", text.lower()).strip("-")
+    """Lossy ASCII slug suitable for pattern slugs and filenames."""
+    slug = _ASCII_SLUG_RE.sub("-", text.lower()).strip("-")
     return (slug[:max_len].rstrip("-")) or "unknown"
+
+
+def normalize_company_key(text: str) -> str:
+    """Unicode-aware, non-truncated company identity key (preserves e.g. 東京 vs 大阪)."""
+    norm = unicodedata.normalize("NFKC", text).casefold().strip()
+    key = _UNICODE_SEP_RE.sub("-", norm).strip("-")
+    return key or norm or "unknown"
 
 
 _SCHEMA_SQL = """
@@ -78,6 +93,7 @@ CREATE TABLE IF NOT EXISTS story_stats (
     result TEXT NOT NULL,
     note TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    UNIQUE(debrief_id, evidence_id),
     FOREIGN KEY (debrief_id) REFERENCES debriefs(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_story_stats_evidence_id ON story_stats(evidence_id);
@@ -93,10 +109,56 @@ CREATE VIRTUAL TABLE IF NOT EXISTS debriefs_fts USING fts5(
 
 
 def _fts_quote(query: str) -> str:
-    tokens = re.findall(r"[A-Za-z0-9_+#.-]+", query)
+    """Safely quote Unicode search tokens for FTS5 MATCH."""
+    tokens = re.findall(r"[\w+#.-]+", query, flags=re.UNICODE)
     if not tokens:
         return ""
     return " OR ".join(f'"{t.replace(chr(34), "")}"' for t in tokens[:8])
+
+
+def _dedup_story_performance(items: list[StoryPerformanceItem]) -> list[StoryPerformanceItem]:
+    """Collapse repeated mentions of the same CV evidence_id within one debrief to a single vote."""
+    grouped: dict[str, tuple[set[str], list[str]]] = {}
+    for item in items:
+        eid = item.evidence_id.strip()
+        if not eid:
+            continue
+        results, notes = grouped.setdefault(eid, (set(), []))
+        results.add(item.result)
+        cleaned_note = item.note.strip()
+        if cleaned_note and cleaned_note not in notes:
+            notes.append(cleaned_note)
+
+    collapsed: list[StoryPerformanceItem] = []
+    for eid, (results, notes) in grouped.items():
+        if len(results) == 1:
+            only = next(iter(results))
+            final_res: Literal["landed", "mixed", "flat"] = (
+                "landed" if only == "landed" else ("flat" if only == "flat" else "mixed")
+            )
+        elif results == {"mixed", "flat"}:
+            final_res = "flat"
+        else:
+            final_res = "mixed"
+        collapsed.append(StoryPerformanceItem(evidence_id=eid, result=final_res, note="; ".join(notes)))
+    return collapsed
+
+
+def _check_row_tuple(
+    check_id: str,
+    report: DiligenceReport,
+    source_path: str | None,
+) -> tuple[str, str, str, str, str, str, str | None, str]:
+    return (
+        check_id,
+        report.job.company,
+        normalize_company_key(report.job.company),
+        report.job.title,
+        report.verdict,
+        report.checked_at.isoformat(),
+        source_path,
+        report.model_dump_json(),
+    )
 
 
 class AssayRepository(Protocol):
@@ -134,16 +196,57 @@ class AssayDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        return conn
+    @contextmanager
+    def _session(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Manage transaction and guaranteed connection closure (even on PRAGMA/commit error)."""
+        conn = sqlite3.connect(self.db_path, isolation_level=None if immediate else "")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA journal_mode = WAL;")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            if immediate or conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.executescript(_SCHEMA_SQL)
+            cur_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if cur_ver < _SCHEMA_VERSION:
+                # 1. Rebuild any legacy ASCII company_slug keys from stored company names
+                for table in ("checks", "debriefs"):
+                    rows = conn.execute(f"SELECT id, company, company_slug FROM {table}").fetchall()
+                    for row in rows:
+                        expected = normalize_company_key(str(row["company"]))
+                        if row["company_slug"] != expected:
+                            conn.execute(
+                                f"UPDATE {table} SET company_slug = ? WHERE id = ?",
+                                (expected, row["id"]),
+                            )
+                # 2. Deduplicate legacy story_stats rows & enforce UNIQUE index on existing DBs
+                conn.execute(
+                    """
+                    DELETE FROM story_stats
+                    WHERE id NOT IN (
+                        SELECT MIN(id) FROM story_stats GROUP BY debrief_id, evidence_id
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_story_stats_debrief_evidence
+                    ON story_stats(debrief_id, evidence_id)
+                    """
+                )
+                conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     # ------------------------------------------------------------------
     # Checks (v0.1 bridge)
@@ -155,7 +258,7 @@ class AssayDB:
         *,
         source_path: str | None = None,
     ) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute(
                 """
                 INSERT INTO checks (
@@ -170,40 +273,37 @@ class AssayDB:
                     source_path=excluded.source_path,
                     report_json=excluded.report_json
                 """,
-                (
-                    check_id,
-                    report.job.company,
-                    slugify_key(report.job.company),
-                    report.job.title,
-                    report.verdict,
-                    report.checked_at.isoformat(),
-                    source_path,
-                    report.model_dump_json(),
-                ),
+                _check_row_tuple(check_id, report, source_path),
             )
 
     def sync_legacy_checks(self, checks_dir: Path) -> int:
-        """Import any existing v0.1 .assay/checks/*.json files not yet indexed in SQLite."""
+        """Idempotently insert v0.1 .assay/checks/*.json files not yet in SQLite."""
         if not checks_dir.exists():
             return 0
         imported = 0
-        with self._connect() as conn:
-            existing = {row["id"] for row in conn.execute("SELECT id FROM checks").fetchall()}
-        for path in sorted(checks_dir.glob("*.json")):
-            check_id = path.stem
-            if check_id in existing:
-                continue
-            try:
-                report = DiligenceReport.model_validate_json(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            self.upsert_check(check_id, report, source_path=str(path))
-            imported += 1
+        with self._session() as conn:
+            for path in sorted(checks_dir.glob("*.json")):
+                check_id = path.stem
+                try:
+                    report = DiligenceReport.model_validate_json(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO checks (
+                        id, company, company_slug, role_title, verdict, checked_at, source_path, report_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO NOTHING
+                    """,
+                    _check_row_tuple(check_id, report, str(path)),
+                )
+                if cur.rowcount == 1:
+                    imported += 1
         return imported
 
     def find_latest_check(self, company: str) -> tuple[str, DiligenceReport] | None:
-        slug = slugify_key(company)
-        with self._connect() as conn:
+        key = normalize_company_key(company)
+        with self._session() as conn:
             row = conn.execute(
                 """
                 SELECT id, report_json FROM checks
@@ -211,7 +311,7 @@ class AssayDB:
                 ORDER BY (company_slug = ?) DESC, checked_at DESC
                 LIMIT 1
                 """,
-                (slug, f"%{slug}%", slug),
+                (key, f"%{key}%", key),
             ).fetchone()
         if row is None:
             return None
@@ -221,10 +321,10 @@ class AssayDB:
     # Debriefs, Patterns & Story Stats
     # ------------------------------------------------------------------
     def save_debrief(self, report: DebriefReport) -> str:
-        """Persist a debrief, update FTS5 index, and compound patterns + CV story hit-rates."""
+        """Persist a debrief, update FTS5 index, and compound verified patterns + story stats."""
         debrief_id = report.id or f"deb_{report.debriefed_at.strftime('%Y%m%d')}_{uuid.uuid4().hex[:8]}"
         stored = report.model_copy(update={"id": debrief_id})
-        company_slug = slugify_key(stored.company)
+        company_key = normalize_company_key(stored.company)
 
         intel_bits = [
             *stored.interviewer_intel.team_pain,
@@ -235,8 +335,7 @@ class AssayDB:
         ]
         critiques_text = " ".join(c.point for c in stored.critiques)
 
-        with self._connect() as conn:
-            # Verify linked_check_id exists before inserting FK (or null out cleanly)
+        with self._session(immediate=True) as conn:
             linked_check_id = stored.linked_check_id
             if linked_check_id is not None:
                 exists = conn.execute("SELECT 1 FROM checks WHERE id = ?", (linked_check_id,)).fetchone()
@@ -254,7 +353,7 @@ class AssayDB:
                 (
                     debrief_id,
                     stored.company,
-                    company_slug,
+                    company_key,
                     stored.role_title,
                     stored.round_type,
                     stored.input_tier,
@@ -282,64 +381,68 @@ class AssayDB:
                 ),
             )
 
-            # Compound recurring blind spots / patterns
-            for sig in stored.pattern_signals:
-                p_slug = slugify_key(sig.slug or sig.title, max_len=48)
-                existing_p = conn.execute(
-                    "SELECT occurrences, debrief_ids_json FROM patterns WHERE slug = ?",
-                    (p_slug,),
-                ).fetchone()
-                if existing_p is None:
-                    conn.execute(
-                        """
-                        INSERT INTO patterns (
-                            slug, title, category, occurrences, status, last_seen_at, fix_cue, debrief_ids_json
-                        ) VALUES (?, ?, ?, 1, 'active', ?, ?, ?)
-                        """,
-                        (
-                            p_slug,
-                            sig.title.strip(),
-                            sig.category,
-                            stored.debriefed_at.isoformat(),
-                            sig.fix_cue.strip(),
-                            json.dumps([debrief_id]),
-                        ),
-                    )
-                else:
-                    ids = json.loads(existing_p["debrief_ids_json"])
-                    if debrief_id not in ids:
-                        ids.append(debrief_id)
-                    conn.execute(
-                        """
-                        UPDATE patterns
-                        SET title = ?, category = ?, occurrences = ?, status = 'active',
-                            last_seen_at = ?, fix_cue = ?, debrief_ids_json = ?
-                        WHERE slug = ?
-                        """,
-                        (
-                            sig.title.strip(),
-                            sig.category,
-                            len(ids),
-                            stored.debriefed_at.isoformat(),
-                            sig.fix_cue.strip(),
-                            json.dumps(ids),
-                            p_slug,
-                        ),
-                    )
+            # Only compound patterns into active memory when citation verification passed
+            if stored.verification.passed:
+                for sig in stored.pattern_signals:
+                    p_slug = slugify_key(sig.slug or sig.title, max_len=48)
+                    existing_p = conn.execute(
+                        "SELECT occurrences, debrief_ids_json FROM patterns WHERE slug = ?",
+                        (p_slug,),
+                    ).fetchone()
+                    if existing_p is None:
+                        conn.execute(
+                            """
+                            INSERT INTO patterns (
+                                slug, title, category, occurrences, status, last_seen_at, fix_cue, debrief_ids_json
+                            ) VALUES (?, ?, ?, 1, 'active', ?, ?, ?)
+                            """,
+                            (
+                                p_slug,
+                                sig.title.strip(),
+                                sig.category,
+                                stored.debriefed_at.isoformat(),
+                                sig.fix_cue.strip(),
+                                json.dumps([debrief_id]),
+                            ),
+                        )
+                    else:
+                        ids = json.loads(existing_p["debrief_ids_json"])
+                        if debrief_id not in ids:
+                            ids.append(debrief_id)
+                        conn.execute(
+                            """
+                            UPDATE patterns
+                            SET title = ?, category = ?, occurrences = ?, status = 'active',
+                                last_seen_at = ?, fix_cue = ?, debrief_ids_json = ?
+                            WHERE slug = ?
+                            """,
+                            (
+                                sig.title.strip(),
+                                sig.category,
+                                len(ids),
+                                stored.debriefed_at.isoformat(),
+                                sig.fix_cue.strip(),
+                                json.dumps(ids),
+                                p_slug,
+                            ),
+                        )
 
-            # Record CV story hit-rate events
-            for story in stored.story_performance:
+            # Deduplicate per-debrief story mentions so each debrief gets at most 1 vote per story
+            for story in _dedup_story_performance(stored.story_performance):
                 conn.execute(
                     """
                     INSERT INTO story_stats (evidence_id, debrief_id, company, result, note, recorded_at)
                     VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(debrief_id, evidence_id) DO UPDATE SET
+                        result = excluded.result,
+                        note = excluded.note
                     """,
                     (
-                        story.evidence_id.strip(),
+                        story.evidence_id,
                         debrief_id,
                         stored.company,
                         story.result,
-                        story.note.strip(),
+                        story.note,
                         stored.debriefed_at.isoformat(),
                     ),
                 )
@@ -352,17 +455,17 @@ class AssayDB:
         company: str | None = None,
         limit: int = 20,
     ) -> list[DebriefReport]:
-        with self._connect() as conn:
+        with self._session() as conn:
             if company:
-                slug = slugify_key(company)
+                key = normalize_company_key(company)
                 rows = conn.execute(
                     """
                     SELECT report_json FROM debriefs
                     WHERE company_slug = ? OR company_slug LIKE ?
-                    ORDER BY debriefed_at DESC
+                    ORDER BY (company_slug = ?) DESC, debriefed_at DESC
                     LIMIT ?
                     """,
-                    (slug, f"%{slug}%", limit),
+                    (key, f"%{key}%", key, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -375,7 +478,7 @@ class AssayDB:
         fts_q = _fts_quote(query)
         if not fts_q:
             return []
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT d.report_json
@@ -390,7 +493,7 @@ class AssayDB:
         return [DebriefReport.model_validate_json(r["report_json"]) for r in rows]
 
     def list_patterns(self, *, active_only: bool = False, limit: int = 25) -> list[StoredPattern]:
-        with self._connect() as conn:
+        with self._session() as conn:
             if active_only:
                 rows = conn.execute(
                     """
@@ -428,7 +531,7 @@ class AssayDB:
         return results
 
     def list_story_stats(self) -> list[StoryStatSummary]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 """
                 SELECT
@@ -462,9 +565,9 @@ class AssayDB:
         round_type: str | None = None,
         note: str | None = None,
     ) -> DebriefReport | None:
-        """Update the outcome on a specific debrief or the latest debrief for a company."""
-        slug = slugify_key(company)
-        with self._connect() as conn:
+        """Atomically update outcome on a specific debrief or exact-match latest company debrief."""
+        key = normalize_company_key(company)
+        with self._session(immediate=True) as conn:
             if debrief_id:
                 row = conn.execute(
                     "SELECT id, report_json FROM debriefs WHERE id = ?",
@@ -474,21 +577,21 @@ class AssayDB:
                 row = conn.execute(
                     """
                     SELECT id, report_json FROM debriefs
-                    WHERE (company_slug = ? OR company_slug LIKE ?) AND round_type = ?
-                    ORDER BY (company_slug = ?) DESC, debriefed_at DESC
+                    WHERE company_slug = ? AND round_type = ?
+                    ORDER BY debriefed_at DESC
                     LIMIT 1
                     """,
-                    (slug, f"%{slug}%", round_type, slug),
+                    (key, round_type),
                 ).fetchone()
             else:
                 row = conn.execute(
                     """
                     SELECT id, report_json FROM debriefs
-                    WHERE company_slug = ? OR company_slug LIKE ?
-                    ORDER BY (company_slug = ?) DESC, debriefed_at DESC
+                    WHERE company_slug = ?
+                    ORDER BY debriefed_at DESC
                     LIMIT 1
                     """,
-                    (slug, f"%{slug}%", slug),
+                    (key,),
                 ).fetchone()
 
             if row is None:

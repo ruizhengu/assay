@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -25,6 +27,11 @@ _COMMITTEE_STYLES = {
     "LEAN_NO_HIRE": ("bold white on red", "red"),
     "NO_HIRE": ("bold white on red", "red"),
 }
+
+
+def _md_cell(text: str) -> str:
+    """Keep dynamic Markdown table cells single-line and escape pipe separators."""
+    return re.sub(r"\r?\n+", " ", text).replace("|", "\\|").strip()
 
 
 def _job_summary_fields(report: DiligenceReport, *, loc_fallback: str) -> tuple[str, str, str]:
@@ -88,9 +95,7 @@ def render_markdown(report: DiligenceReport) -> str:
             ]
         )
         for row in report.fit_matrix:
-            req = row.requirement.replace("|", "\\|")
-            ev = row.evidence.replace("|", "\\|")
-            lines.append(f"| {req} | **{row.status.upper()}** | {ev} |")
+            lines.append(f"| {_md_cell(row.requirement)} | **{row.status.upper()}** | {_md_cell(row.evidence)} |")
         lines.append("")
 
     if report.talking_points:
@@ -321,18 +326,17 @@ def render_debrief_markdown(report: DebriefReport) -> str:
     if report.rubric_scores:
         lines.extend(["## Rubric Breakdown", "", "| Dimension | Rating | Note |", "| :--- | :---: | :--- |"])
         for r in report.rubric_scores:
-            dim = r.dimension.replace("|", "\\|")
-            note = r.note.replace("|", "\\|")
+            dim = _md_cell(r.dimension)
+            note = _md_cell(r.note)
             if r.evidence_quote:
-                ts_part = f"[{r.timestamp}] " if r.timestamp else ""
-                q_safe = r.evidence_quote.replace("|", "\\|")
-                note = f'{note} ({ts_part}"{q_safe}")'
+                ts_part = f"[{_md_cell(r.timestamp)}] " if r.timestamp else ""
+                note = f'{note} ({ts_part}"{_md_cell(r.evidence_quote)}")'
             lines.append(f"| {dim} | **{r.rating.upper()}** | {note} |")
         lines.append("")
 
     recap_tag = " *(recap)*" if report.input_tier == "recap_or_summary" else ""
     if report.strengths:
-        lines.extend(["## Verified Strengths", ""])
+        lines.extend(["## Strengths", ""])
         for s in report.strengths:
             suffix = recap_tag if not s.evidence_quote else ""
             lines.append(f"- {s.point}{suffix}")
@@ -370,7 +374,7 @@ def render_debrief_markdown(report: DebriefReport) -> str:
         lines.append("")
 
     if report.pattern_signals:
-        lines.extend(["## Compounding Patterns Updated", ""])
+        lines.extend(["## Detected Patterns", ""])
         for p in report.pattern_signals:
             lines.append(f"- **{p.title}** (`{p.slug}`) — *Fix cue:* {p.fix_cue}")
         lines.append("")
@@ -493,7 +497,7 @@ def render_debrief_terminal(report: DebriefReport, console: Console) -> None:
             for p in report.pattern_signals
         ]
         console.print(
-            Panel("\n".join(p_lines), title="[bold magenta]Compounding Patterns Updated[/]", border_style="magenta", padding=(0, 2))
+            Panel("\n".join(p_lines), title="[bold magenta]Detected Patterns[/]", border_style="magenta", padding=(0, 2))
         )
 
     if not report.verification.passed:
