@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast, get_args
 
 import typer
 from rich import box
@@ -13,9 +15,19 @@ from rich.table import Table
 
 from assay import __version__
 from assay.analyzer import analyze_job
-from assay.config import DEFAULT_HOME_DIR, load_env_files, resolve_paths
+from assay.brief import BriefContext, generate_brief
+from assay.config import DEFAULT_HOME_DIR, AssayPaths, load_env_files, resolve_paths
+from assay.db import AssayDB
+from assay.debrief import analyze_debrief
 from assay.fetchers import FetchBlockedError, fetch_job
-from assay.llm import LLMError, NoProviderConfiguredError, create_llm_client, list_provider_status
+from assay.llm import (
+    LLMClient,
+    LLMError,
+    NoProviderConfiguredError,
+    create_llm_client,
+    list_provider_status,
+)
+from assay.models import CVProfile, OutcomeStatus, RoundType
 from assay.profile import (
     dump_profile_yaml,
     extract_text_from_file,
@@ -23,9 +35,22 @@ from assay.profile import (
     load_profile,
     starter_template_yaml,
 )
-from assay.render import render_markdown, render_terminal_card
+from assay.render import (
+    render_brief_markdown,
+    render_brief_terminal,
+    render_debrief_markdown,
+    render_debrief_terminal,
+    render_markdown,
+    render_terminal_card,
+)
 from assay.signals import analyze_signals
-from assay.store import list_saved_reports, save_report
+from assay.store import (
+    list_saved_reports,
+    save_brief_markdown,
+    save_debrief_markdown,
+    save_report,
+)
+from assay.transcript import ingest_interview_input
 
 app = typer.Typer(
     name="assay",
@@ -165,6 +190,13 @@ def check(
     saved = None
     if not no_save:
         saved = save_report(report, paths.checks_dir)
+        try:
+            db = AssayDB(paths.db_path)
+            db.upsert_check(saved.json_path.stem, report, source_path=str(saved.json_path))
+        except (OSError, sqlite3.Error) as exc:
+            err_console.print(
+                f"[yellow]Warning: saved check files, but SQLite index update failed:[/] {escape(str(exc))}"
+            )
 
     if out is not None:
         out_path = out.expanduser().resolve()
@@ -352,6 +384,421 @@ def doctor() -> None:
     if len(configured) > 1:
         others = ", ".join(f"{c.provider} ({c.default_model})" for c in configured[1:])
         console.print(f"LLM other:  [dim]{others}[/]")
+
+
+_VALID_ROUNDS: tuple[str, ...] = get_args(RoundType)
+_VALID_OUTCOMES: tuple[str, ...] = get_args(OutcomeStatus)
+
+
+def _parse_round_option(raw: str | None, *, allow_auto: bool = True) -> RoundType | None:
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if allow_auto and norm == "auto":
+        return None
+    if norm not in _VALID_ROUNDS:
+        choices = ("auto", *_VALID_ROUNDS) if allow_auto else _VALID_ROUNDS
+        err_console.print(
+            f"[red]Invalid --round '{escape(raw)}'.[/] Choose from: {', '.join(choices)}."
+        )
+        raise typer.Exit(code=1)
+    return cast(RoundType, norm)
+
+
+def _load_cli_runtime(
+    *,
+    cv: Path | None,
+    provider: str | None,
+    model: str | None,
+    need_llm: bool,
+) -> tuple[AssayPaths, CVProfile | None, str | None, LLMClient | None]:
+    try:
+        paths = resolve_paths(explicit_cv=cv)
+    except FileNotFoundError as exc:
+        err_console.print(f"[red]Error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    profile: CVProfile | None = None
+    cv_source: str | None = None
+    if paths.cv_path is not None:
+        try:
+            profile, cv_fmt = load_profile(paths.cv_path)
+            cv_source = f"{paths.cv_path} ({cv_fmt})"
+        except Exception as exc:
+            err_console.print(
+                f"[red]Failed to load CV '{escape(str(paths.cv_path))}':[/] {escape(str(exc))}"
+            )
+            raise typer.Exit(code=1) from exc
+
+    llm: LLMClient | None = None
+    if need_llm:
+        try:
+            llm = create_llm_client(provider=provider, model=model)
+        except NoProviderConfiguredError as exc:
+            err_console.print(f"[yellow]{escape(str(exc))}[/]")
+            raise typer.Exit(code=2) from exc
+        except LLMError as exc:
+            err_console.print(f"[red]LLM configuration error:[/] {escape(str(exc))}")
+            raise typer.Exit(code=1) from exc
+
+    return paths, profile, cv_source, llm
+
+
+@app.command()
+def debrief(
+    source: Annotated[
+        str,
+        typer.Argument(
+            help="Path to .vtt/.srt/.txt/.md transcript, Wispr Flow recap, summary, or '-' for stdin."
+        ),
+    ],
+    company: Annotated[
+        str,
+        typer.Option("--company", "-c", help="Company name (used to link prior checks & rounds)."),
+    ],
+    round_type: Annotated[
+        str | None,
+        typer.Option(
+            "--round",
+            "-r",
+            help="Round type: auto, recruiter, coding, system_design, hiring_manager, behavioral, general.",
+        ),
+    ] = None,
+    role: Annotated[
+        str | None,
+        typer.Option("--role", help="Role title (auto-filled from linked check if omitted)."),
+    ] = None,
+    me: Annotated[
+        str | None,
+        typer.Option("--me", help="Your speaker label in the transcript (e.g. 'Ruizhen' or 'Speaker 2')."),
+    ] = None,
+    cv: Annotated[
+        Path | None,
+        typer.Option("--cv", help="Path to cv.yaml, RenderCV YAML, or JSON Resume."),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help="LLM provider: custom, anthropic, openai, gemini, zai, openrouter, ollama.",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override model ID for the active provider."),
+    ] = None,
+    deep: Annotated[
+        bool,
+        typer.Option("--deep", help="Use higher reasoning effort for deeper rubric critique."),
+    ] = False,
+    md: Annotated[
+        bool,
+        typer.Option("--md", help="Print GitHub-Flavored Markdown scorecard to stdout."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured DebriefReport JSON to stdout."),
+    ] = False,
+    no_save: Annotated[
+        bool,
+        typer.Option("--no-save", help="Do not persist debrief to SQLite or .assay/debriefs/."),
+    ] = False,
+) -> None:
+    """Debrief a post-interview transcript, Wispr Flow recap, or meeting summary."""
+    chosen_round = _parse_round_option(round_type, allow_auto=True)
+    paths, profile, _cv_source, llm = _load_cli_runtime(
+        cv=cv, provider=provider, model=model, need_llm=True
+    )
+    assert llm is not None
+
+    if source == "-":
+        raw_text = sys.stdin.read()
+        source_label = "stdin"
+    else:
+        src_path = Path(source).expanduser()
+        if not src_path.is_file():
+            err_console.print(f"[red]Transcript/recap file not found:[/] {escape(str(src_path))}")
+            raise typer.Exit(code=1)
+        raw_text = src_path.read_text(encoding="utf-8", errors="replace")
+        source_label = str(src_path)
+
+    try:
+        ingested = ingest_interview_input(
+            raw_text,
+            source_label=source_label,
+            profile=profile,
+            me_speaker=me,
+        )
+    except ValueError as exc:
+        err_console.print(f"[red]Input error:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    db = AssayDB(paths.db_path)
+    db.sync_legacy_checks(paths.checks_dir)
+    linked = db.find_latest_check(company)
+    linked_check_id = linked[0] if linked else None
+    linked_check = linked[1] if linked else None
+    active_patterns = db.list_patterns(active_only=True)
+
+    quiet_status = md or as_json
+    try:
+        if quiet_status:
+            report = analyze_debrief(
+                ingested,
+                company=company,
+                llm=llm,
+                role_title=role,
+                round_type=chosen_round,
+                linked_check_id=linked_check_id,
+                linked_check=linked_check,
+                profile=profile,
+                active_patterns=active_patterns,
+                deep=deep,
+            )
+        else:
+            base_msg = (
+                f"Debriefing {escape(company)} ({escape(ingested.input_tier)} · "
+                f"{escape(llm.provider)}/{escape(llm.model)})"
+            )
+            with err_console.status(f"{base_msg}...") as status:
+                report = analyze_debrief(
+                    ingested,
+                    company=company,
+                    llm=llm,
+                    role_title=role,
+                    round_type=chosen_round,
+                    linked_check_id=linked_check_id,
+                    linked_check=linked_check,
+                    profile=profile,
+                    active_patterns=active_patterns,
+                    deep=deep,
+                    on_progress=lambda step: status.update(f"{base_msg} · {escape(step)}"),
+                )
+    except LLMError as exc:
+        err_console.print(f"[red]Debrief failed:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    saved_md: Path | None = None
+    if not no_save:
+        debrief_id = db.save_debrief(report)
+        report = report.model_copy(update={"id": debrief_id})
+        try:
+            saved_md = save_debrief_markdown(report, paths.debriefs_dir)
+        except OSError as exc:
+            err_console.print(
+                f"[yellow]Warning: debrief committed to DB ({escape(debrief_id)}), "
+                f"but Markdown export failed:[/] {escape(str(exc))}"
+            )
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+    elif md:
+        typer.echo(render_debrief_markdown(report), nl=False)
+    else:
+        render_debrief_terminal(report, console)
+        if saved_md is not None:
+            console.print(
+                f"[dim]Saved: {escape(str(saved_md))} · DB id: {escape(report.id or '')} "
+                f"· Log result later with: assay outcome \"{escape(company)}\" passed|rejected|ghosted[/]"
+            )
+
+
+@app.command()
+def brief(
+    company: Annotated[str, typer.Argument(help="Company name for your upcoming interview.")],
+    round_type: Annotated[
+        str,
+        typer.Option(
+            "--round",
+            "-r",
+            help="Upcoming round type: auto, recruiter, coding, system_design, hiring_manager, behavioral, general.",
+        ),
+    ] = "general",
+    interviewer: Annotated[
+        str | None,
+        typer.Option("--interviewer", "-i", help="Interviewer name or role if known."),
+    ] = None,
+    cv: Annotated[
+        Path | None,
+        typer.Option("--cv", help="Path to cv.yaml, RenderCV YAML, or JSON Resume."),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="LLM provider override."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Model ID override."),
+    ] = None,
+    no_llm: Annotated[
+        bool,
+        typer.Option("--no-llm", help="Assemble instant deterministic brief from local SQLite memory."),
+    ] = False,
+    md: Annotated[
+        bool,
+        typer.Option("--md", help="Print GitHub-Flavored Markdown brief to stdout."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured PreCallBrief JSON to stdout."),
+    ] = False,
+    no_save: Annotated[
+        bool,
+        typer.Option("--no-save", help="Do not save brief Markdown under .assay/briefs/."),
+    ] = False,
+) -> None:
+    """Generate a 60-second pre-call cheat sheet from your local compounding memory."""
+    typed_round: RoundType = _parse_round_option(round_type, allow_auto=True) or "general"
+    paths, profile, _cv_source, llm = _load_cli_runtime(
+        cv=cv, provider=provider, model=model, need_llm=not no_llm
+    )
+
+    db = AssayDB(paths.db_path)
+    db.sync_legacy_checks(paths.checks_dir)
+    linked = db.find_latest_check(company)
+    company_debriefs = db.list_debriefs(company=company, limit=5)
+    related_debriefs: list = []
+    if not company_debriefs:
+        related_debriefs = db.search_debriefs(company, limit=3)
+
+    ctx = BriefContext(
+        company=company,
+        round_type=typed_round,
+        interviewer=interviewer,
+        linked_check_id=linked[0] if linked else None,
+        linked_check=linked[1] if linked else None,
+        company_debriefs=company_debriefs,
+        related_debriefs=related_debriefs,
+        active_patterns=db.list_patterns(active_only=True, limit=10),
+        story_stats=db.list_story_stats(),
+        profile=profile,
+    )
+
+    quiet_status = md or as_json
+    try:
+        if quiet_status or llm is None:
+            result = generate_brief(ctx, llm=llm)
+        else:
+            base_msg = f"Building 60-sec brief for {escape(company)} ({escape(llm.provider)}/{escape(llm.model)})"
+            with err_console.status(f"{base_msg}...") as status:
+                result = generate_brief(
+                    ctx,
+                    llm=llm,
+                    on_progress=lambda step: status.update(f"{base_msg} · {escape(step)}"),
+                )
+    except LLMError as exc:
+        err_console.print(f"[red]Brief generation failed:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    saved_md: Path | None = None
+    if not no_save:
+        saved_md = save_brief_markdown(result, paths.briefs_dir)
+
+    if as_json:
+        typer.echo(result.model_dump_json(indent=2))
+    elif md:
+        typer.echo(render_brief_markdown(result), nl=False)
+    else:
+        render_brief_terminal(result, console)
+        if saved_md is not None:
+            console.print(f"[dim]Saved: {escape(str(saved_md))}[/]")
+
+
+@app.command()
+def patterns(
+    show_all: Annotated[
+        bool,
+        typer.Option("--all", help="Include improving/resolved patterns in addition to active ones."),
+    ] = False,
+) -> None:
+    """Show your recurring interview blind spots and CV story hit-rates."""
+    paths = resolve_paths()
+    db = AssayDB(paths.db_path)
+    pats = db.list_patterns(active_only=not show_all)
+    stories = db.list_story_stats()
+
+    if not pats and not stories:
+        console.print(
+            "[dim]No debrief patterns recorded yet. Run `assay debrief <transcript|-> --company <name>` first.[/]"
+        )
+        return
+
+    if pats:
+        table = Table(title="Recurring Interview Patterns", box=box.SIMPLE_HEAVY, expand=True)
+        table.add_column("Count", justify="right", width=6, no_wrap=True)
+        table.add_column("Pattern", style="bold")
+        table.add_column("Category", width=14, style="dim")
+        table.add_column("Fix Cue")
+        for p in pats:
+            table.add_row(
+                f"[bold red]{p.occurrences}x[/]" if p.occurrences >= 2 else f"{p.occurrences}x",
+                f"{escape(p.title)} [dim]({escape(p.slug)})[/]",
+                escape(p.category),
+                escape(p.fix_cue),
+            )
+        console.print(table)
+
+    if stories:
+        st_table = Table(title="CV Story Hit-Rate", box=box.SIMPLE_HEAVY, expand=True)
+        st_table.add_column("Evidence ID", style="cyan bold")
+        st_table.add_column("Hit Rate", justify="right", width=9, no_wrap=True)
+        st_table.add_column("Landed / Mixed / Flat", justify="center", width=22, no_wrap=True)
+        for st in stories:
+            pct = f"{st.hit_rate:.0%}"
+            style = "green" if st.hit_rate >= 0.7 else ("yellow" if st.hit_rate >= 0.4 else "red")
+            st_table.add_row(
+                escape(st.evidence_id),
+                f"[{style}]{pct}[/]",
+                f"[green]{st.landed}L[/] / [yellow]{st.mixed}M[/] / [red]{st.flat}F[/]",
+            )
+        console.print(st_table)
+
+
+@app.command()
+def outcome(
+    company: Annotated[str, typer.Argument(help="Company name to record the round outcome for.")],
+    status: Annotated[str, typer.Argument(help="Outcome: passed, rejected, ghosted, or pending.")],
+    round_type: Annotated[
+        str | None,
+        typer.Option("--round", "-r", help="Optional round type filter if multiple rounds exist."),
+    ] = None,
+    debrief_id: Annotated[
+        str | None,
+        typer.Option("--debrief-id", help="Exact debrief ID (overrides company lookup)."),
+    ] = None,
+    note: Annotated[
+        str | None,
+        typer.Option("--note", "-n", help="Optional recruiter feedback or rejection note."),
+    ] = None,
+) -> None:
+    """Log the real outcome (passed / rejected / ghosted) for a past interview debrief."""
+    norm = status.strip().lower()
+    if norm not in _VALID_OUTCOMES:
+        err_console.print(
+            f"[red]Invalid outcome '{escape(status)}'.[/] Choose from: {', '.join(_VALID_OUTCOMES)}."
+        )
+        raise typer.Exit(code=1)
+    typed_outcome = cast(OutcomeStatus, norm)
+    parsed_round = _parse_round_option(round_type, allow_auto=False)
+
+    paths = resolve_paths()
+    db = AssayDB(paths.db_path)
+    updated = db.record_outcome(
+        company,
+        typed_outcome,
+        debrief_id=debrief_id,
+        round_type=parsed_round,
+        note=note,
+    )
+    if updated is None:
+        err_console.print(f"[yellow]No saved debrief found matching '{escape(company)}'.[/]")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[green]Updated outcome:[/] [bold]{escape(updated.company)}[/] ({escape(updated.round_type)}) "
+        f"→ [bold]{escape(updated.outcome.upper())}[/] "
+        f"[dim](predicted {updated.pass_odds_low}–{updated.pass_odds_high}%, id: {escape(updated.id or '')})[/]"
+    )
 
 
 @app.command()

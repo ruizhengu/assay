@@ -75,7 +75,28 @@ assay check "https://jobs.ashbyhq.com/<company>/<job-id>" --cv path/to/your_cv.y
 pbpaste | assay check -
 ```
 
-### 4. Inspect history & config
+### 4. Post-interview debrief & compounding loop (`v0.2`)
+
+Works with **timestamped `.vtt`/`.srt`/Granola/Zoom transcripts**, **plain pasted transcripts**, or **Wispr Flow voice recaps / meeting summaries / rejection emails** (auto-detected):
+
+```bash
+# Debrief a recorded call (.vtt / .srt / .txt)
+assay debrief call.vtt --company Archways --round coding --me "Ruizhen"
+
+# Or dictate a 60-second recap via Wispr Flow and pipe straight in
+pbpaste | assay debrief - --company Archways --round hiring_manager
+
+# Generate a 60-second pre-call cheat sheet before your next round
+assay brief Archways --round system_design
+
+# Inspect your recurring blind spots & CV story hit-rates across all interviews
+assay patterns
+
+# Close the calibration loop when you hear back
+assay outcome Archways passed --note "Moving to final panel"
+```
+
+### 5. Inspect history & config
 
 ```bash
 assay history          # table of saved checks in .assay/checks/ or ~/.assay/checks/
@@ -134,9 +155,10 @@ No API key? Pass `--no-llm` for instant deterministic comp, staleness, trap, and
 
 ## Roadmap
 
-- **v0.1 (`check` + `init` + `history`)** — *Shipped*: Pre-apply BS check, Ashby/Greenhouse/Lever + universal HTML/JSON-LD + stdin, deterministic RenderCV/JSON Resume import, CV alignment matrix, anti-slop talking points, local `.md` + `.json` store.
-- **v0.2 (`debrief <call.vtt>` + `brief <company>`)** — *Next*: Transcript & rejection analyzer that extracts your recurring blind spots and continuously updates a tailored 60-second pre-call checklist.
-- **v0.3 (`status`)** — Local SQLite pipeline tracker with stage-weighted offer odds, automatic silence decay, and a daily follow-up queue.
+- **v0.1 (`check` + `init` + `history`)** — *Shipped*: Pre-apply BS check, Ashby/Greenhouse/Lever + universal HTML/JSON-LD + stdin, deterministic RenderCV/JSON Resume import, fast triage + `--deep` prep, anti-slop talking points.
+- **v0.2 (`debrief` + `brief` + `patterns` + `outcome`)** — *Shipped*: 3-tier transcript / Wispr Flow recap ingestion, citation-verified Hiring Committee Scorecards, SQLite + FTS5 compounding memory, CV story hit-rates, and 60-second pre-call briefs.
+- **v0.3 (`status` + `assay ui`)** — *Next*: Stage-weighted pipeline odds with silence decay + thin local FastAPI drag-and-drop web UI over the exact same SQLite engine.
+- **v0.4 (Open-Core Hosted Web App)** — Optional hosted Docker + Stripe one-time 90-Day Pass for non-CLI users.
 
 ---
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -9,7 +11,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from assay.models import DiligenceReport
+from assay.models import DebriefReport, DiligenceReport, PreCallBrief
 
 _VERDICT_STYLES = {
     "GO": ("bold black on green", "green"),
@@ -17,6 +19,19 @@ _VERDICT_STYLES = {
     "SKIP": ("bold white on red", "red"),
     "SCAN_ONLY": ("bold black on cyan", "cyan"),
 }
+
+_COMMITTEE_STYLES = {
+    "STRONG_HIRE": ("bold black on green", "green"),
+    "HIRE": ("bold black on green", "green"),
+    "LEAN_HIRE": ("bold black on yellow", "yellow"),
+    "LEAN_NO_HIRE": ("bold white on red", "red"),
+    "NO_HIRE": ("bold white on red", "red"),
+}
+
+
+def _md_cell(text: str) -> str:
+    """Keep dynamic Markdown table cells single-line and escape pipe separators."""
+    return re.sub(r"\r?\n+", " ", text).replace("|", "\\|").strip()
 
 
 def _job_summary_fields(report: DiligenceReport, *, loc_fallback: str) -> tuple[str, str, str]:
@@ -80,9 +95,7 @@ def render_markdown(report: DiligenceReport) -> str:
             ]
         )
         for row in report.fit_matrix:
-            req = row.requirement.replace("|", "\\|")
-            ev = row.evidence.replace("|", "\\|")
-            lines.append(f"| {req} | **{row.status.upper()}** | {ev} |")
+            lines.append(f"| {_md_cell(row.requirement)} | **{row.status.upper()}** | {_md_cell(row.evidence)} |")
         lines.append("")
 
     if report.talking_points:
@@ -221,7 +234,7 @@ def render_terminal_card(report: DiligenceReport, console: Console) -> None:
         )
         tp_lines: list[str] = []
         for tp in report.talking_points:
-            cites = " ".join(f"[cyan][{escape(cid)}][/]" for cid in tp.cited_evidence_ids)
+            cites = " ".join(f"[cyan]{escape(f'[{cid}]')}[/]" for cid in tp.cited_evidence_ids)
             cite_part = f" {cites}" if cites else ""
             tp_lines.append(f"[bold]{escape(tp.angle)}[/]{cite_part}\n  {escape(tp.text)}")
         if not report.slop_audit.passed:
@@ -273,4 +286,314 @@ def render_terminal_card(report: DiligenceReport, console: Console) -> None:
             "[dim]Tip: Run [bold]assay init --from <cv.yaml|resume.pdf>[/] (or pass [bold]--cv <file>[/]) "
             "to unlock CV alignment checks.[/]"
         )
+    console.print()
+
+
+# ---------------------------------------------------------------------------
+# v0.2 — Debrief Scorecard & 60-Second Pre-Call Brief Renderers
+# ---------------------------------------------------------------------------
+
+
+def _format_quote_md(quote: str | None, ts: str | None) -> str:
+    if not quote:
+        return ""
+    ts_part = f"[{ts}] " if ts else ""
+    return f'  > {ts_part}"{quote}"'
+
+
+def render_debrief_markdown(report: DebriefReport) -> str:
+    """Render a DebriefReport to portable GitHub-Flavored Markdown."""
+    role_part = f" — {report.role_title}" if report.role_title else ""
+    verif_label = (
+        f"PASS ({report.verification.verified_quotes}/{report.verification.checked_quotes} quotes)"
+        if report.verification.passed
+        else f"WARN ({len(report.verification.violations)} issue(s))"
+    )
+    lines: list[str] = [
+        f"# [{report.verdict}] {report.company}{role_part} ({report.round_type})",
+        "",
+        f"- **Calibrated Level:** {report.calibrated_level}",
+        f"- **Pass Odds:** {report.pass_odds_low}%–{report.pass_odds_high}%",
+        f"- **Input Tier:** `{report.input_tier}` · **Citation Check:** {verif_label}",
+        f"- **Outcome:** `{report.outcome}`" + (f" ({report.outcome_note})" if report.outcome_note else ""),
+        "",
+    ]
+    if report.confidence_caveat:
+        lines.extend([f"> **Note:** {report.confidence_caveat}", ""])
+
+    lines.extend([f"> **Hiring Committee Summary:** {report.committee_summary}", ""])
+
+    if report.rubric_scores:
+        lines.extend(["## Rubric Breakdown", "", "| Dimension | Rating | Note |", "| :--- | :---: | :--- |"])
+        for r in report.rubric_scores:
+            dim = _md_cell(r.dimension)
+            note = _md_cell(r.note)
+            if r.evidence_quote:
+                ts_part = f"[{_md_cell(r.timestamp)}] " if r.timestamp else ""
+                note = f'{note} ({ts_part}"{_md_cell(r.evidence_quote)}")'
+            lines.append(f"| {dim} | **{r.rating.upper()}** | {note} |")
+        lines.append("")
+
+    recap_tag = " *(recap)*" if report.input_tier == "recap_or_summary" else ""
+    if report.strengths:
+        lines.extend(["## Strengths", ""])
+        for s in report.strengths:
+            suffix = recap_tag if not s.evidence_quote else ""
+            lines.append(f"- {s.point}{suffix}")
+            if q := _format_quote_md(s.evidence_quote, s.timestamp):
+                lines.append(q)
+        lines.append("")
+
+    if report.critiques:
+        lines.extend(["## Critiques & Blind Spots", ""])
+        for c in report.critiques:
+            suffix = recap_tag if not c.evidence_quote else ""
+            lines.append(f"- {c.point}{suffix}")
+            if q := _format_quote_md(c.evidence_quote, c.timestamp):
+                lines.append(q)
+        lines.append("")
+
+    if report.interviewer_intel.has_any():
+        lines.extend(["## Interviewer Intelligence (What They Revealed)", ""])
+        intel_groups = [
+            ("Team Pain", report.interviewer_intel.team_pain),
+            ("Tech Stack", report.interviewer_intel.tech_stack),
+            ("Next Round", report.interviewer_intel.next_round_clues),
+            ("Hidden Priorities", report.interviewer_intel.hidden_priorities),
+            ("Comp / Leveling", report.interviewer_intel.comp_or_level_clues),
+        ]
+        for label, items in intel_groups:
+            if items:
+                lines.append(f"- **{label}:** " + "; ".join(items))
+        lines.append("")
+
+    if report.story_performance:
+        lines.extend(["## CV Story Performance", ""])
+        for sp in report.story_performance:
+            lines.append(f"- `{sp.evidence_id}` — **{sp.result.upper()}**: {sp.note}")
+        lines.append("")
+
+    if report.pattern_signals:
+        lines.extend(["## Detected Patterns", ""])
+        for p in report.pattern_signals:
+            lines.append(f"- **{p.title}** (`{p.slug}`) — *Fix cue:* {p.fix_cue}")
+        lines.append("")
+
+    if not report.verification.passed:
+        lines.extend(["## Citation Verification Warnings", ""])
+        for v in report.verification.violations:
+            lines.append(f"- {v}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_debrief_terminal(report: DebriefReport, console: Console) -> None:
+    """Render a high-signal Hiring Committee Debrief Card to the terminal."""
+    badge_style, border_style = _COMMITTEE_STYLES.get(report.verdict, ("bold white on blue", "blue"))
+    verif_text = (
+        f"Verified ({report.verification.verified_quotes}/{report.verification.checked_quotes})"
+        if report.verification.passed
+        else f"{len(report.verification.violations)} citation warn"
+    )
+
+    header = Text()
+    header.append(f" {report.verdict} ", style=badge_style)
+    header.append(f"  {report.company}", style="bold white")
+    if report.role_title:
+        header.append(" — ", style="dim")
+        header.append(report.role_title, style="bold cyan")
+    header.append("\n")
+    header.append("Round: ", style="dim")
+    header.append(report.round_type, style="bold")
+    header.append("   |   ", style="dim")
+    header.append(f"Level: {report.calibrated_level}", style="white")
+    header.append("   |   ", style="dim")
+    header.append(f"Odds: {report.pass_odds_low}–{report.pass_odds_high}%", style="bold")
+    header.append("   |   ", style="dim")
+    header.append(f"{report.input_tier} · {verif_text}", style="green" if report.verification.passed else "yellow")
+    header.append("\n\n")
+    header.append(report.committee_summary, style="white")
+
+    console.print()
+    console.print(Panel(header, border_style=border_style, padding=(1, 2)))
+
+    if report.confidence_caveat:
+        console.print(f"[yellow]Note:[/] [dim]{escape(report.confidence_caveat)}[/]")
+
+    if report.rubric_scores:
+        table = Table(title="Hiring Committee Rubric", box=box.SIMPLE_HEAVY, expand=True)
+        table.add_column("Dimension", style="bold", ratio=2)
+        table.add_column("Rating", justify="center", width=10)
+        table.add_column("Evidence / Note", ratio=5)
+        r_styles = {
+            "strong": "[bold green]STRONG[/]",
+            "solid": "[green]SOLID[/]",
+            "mixed": "[bold yellow]MIXED[/]",
+            "weak": "[bold red]WEAK[/]",
+        }
+        for row in report.rubric_scores:
+            note_txt = escape(row.note)
+            if row.evidence_quote:
+                ts_prefix = f"{escape(f'[{row.timestamp}]')} " if row.timestamp else ""
+                note_txt += f'\n[dim italic]{ts_prefix}"{escape(row.evidence_quote)}"[/]'
+            table.add_row(escape(row.dimension), r_styles.get(row.rating, escape(row.rating.upper())), note_txt)
+        console.print(table)
+
+    recap_badge = f" [dim]{escape('[recap]')}[/]" if report.input_tier == "recap_or_summary" else ""
+    if report.strengths:
+        s_lines: list[str] = []
+        for s in report.strengths:
+            badge = recap_badge if not s.evidence_quote else ""
+            s_lines.append(f"[green]+[/] {escape(s.point)}{badge}")
+            if s.evidence_quote:
+                ts_prefix = f"{escape(f'[{s.timestamp}]')} " if s.timestamp else ""
+                s_lines.append(f'    [dim italic]{ts_prefix}"{escape(s.evidence_quote)}"[/]')
+        console.print(Panel("\n".join(s_lines), title="[bold green]Strengths[/]", border_style="green", padding=(0, 2)))
+
+    if report.critiques:
+        c_lines: list[str] = []
+        for c in report.critiques:
+            badge = recap_badge if not c.evidence_quote else ""
+            c_lines.append(f"[red]![/] {escape(c.point)}{badge}")
+            if c.evidence_quote:
+                ts_prefix = f"{escape(f'[{c.timestamp}]')} " if c.timestamp else ""
+                c_lines.append(f'    [dim italic]{ts_prefix}"{escape(c.evidence_quote)}"[/]')
+        console.print(Panel("\n".join(c_lines), title="[bold red]Critiques & Blind Spots[/]", border_style="red", padding=(0, 2)))
+
+    if report.interviewer_intel.has_any():
+        intel_lines: list[str] = []
+        for label, items in (
+            ("Team Pain", report.interviewer_intel.team_pain),
+            ("Tech Stack", report.interviewer_intel.tech_stack),
+            ("Next Round", report.interviewer_intel.next_round_clues),
+            ("Hidden Priorities", report.interviewer_intel.hidden_priorities),
+            ("Comp / Level", report.interviewer_intel.comp_or_level_clues),
+        ):
+            if items:
+                joined = "; ".join(escape(x) for x in items)
+                intel_lines.append(f"[bold]{label}:[/] {joined}")
+        console.print(
+            Panel(
+                "\n".join(intel_lines),
+                title="[bold cyan]Interviewer Intelligence[/]",
+                border_style="cyan",
+                padding=(0, 2),
+            )
+        )
+
+    if report.story_performance:
+        sp_lines: list[str] = []
+        sp_styles = {"landed": "[bold green]LANDED[/]", "mixed": "[bold yellow]MIXED[/]", "flat": "[bold red]FLAT[/]"}
+        for sp in report.story_performance:
+            sp_lines.append(
+                f"[cyan]{escape(f'[{sp.evidence_id}]')}[/] {sp_styles.get(sp.result, escape(sp.result))} — {escape(sp.note)}"
+            )
+        console.print(Panel("\n".join(sp_lines), title="[bold]CV Story Performance[/]", border_style="blue", padding=(0, 2)))
+
+    if report.pattern_signals:
+        p_lines = [
+            f"• [bold]{escape(p.title)}[/] [dim]({escape(p.slug)})[/]\n  [green]Fix cue:[/] {escape(p.fix_cue)}"
+            for p in report.pattern_signals
+        ]
+        console.print(
+            Panel("\n".join(p_lines), title="[bold magenta]Detected Patterns[/]", border_style="magenta", padding=(0, 2))
+        )
+
+    if not report.verification.passed:
+        v_lines = "\n".join(f"• {escape(v)}" for v in report.verification.violations)
+        console.print(Panel(v_lines, title="[bold yellow]Citation Verification Warnings[/]", border_style="yellow", padding=(0, 2)))
+
+    console.print()
+
+
+def render_brief_markdown(brief: PreCallBrief) -> str:
+    """Render a 60-Second Pre-Call Brief to portable GitHub-Flavored Markdown."""
+    role_part = f" — {brief.role_title}" if brief.role_title else ""
+    lines: list[str] = [
+        f"# 60-Second Brief: {brief.company}{role_part} ({brief.round_type})",
+        "",
+        f"> {brief.headline}",
+        "",
+    ]
+    if brief.interviewer:
+        lines.extend([f"- **Interviewer:** {brief.interviewer}", ""])
+
+    if brief.top_traps:
+        lines.extend(["## Top Personal Traps to Avoid", ""])
+        for t in brief.top_traps:
+            slug_part = f" (`{t.pattern_slug}`)" if t.pattern_slug else ""
+            lines.append(f"- **{t.trap}**{slug_part} → *{t.fix_cue}*")
+        lines.append("")
+
+    if brief.company_context:
+        lines.extend(["## Company & JD Gaps", ""])
+        for item in brief.company_context:
+            lines.append(f"- {item}")
+        lines.append("")
+
+    if brief.prior_round_intel:
+        lines.extend(["## Prior Round Intelligence", ""])
+        for item in brief.prior_round_intel:
+            lines.append(f"- {item}")
+        lines.append("")
+
+    if brief.stories_to_deploy:
+        lines.extend(["## CV Stories to Deploy", ""])
+        for st in brief.stories_to_deploy:
+            lines.append(f"- `{st.evidence_id}` (**{st.angle}**): {st.why_now}")
+        lines.append("")
+
+    if brief.questions_to_ask:
+        lines.extend(["## Sharp Questions to Ask", ""])
+        for idx, q in enumerate(brief.questions_to_ask, 1):
+            lines.append(f"{idx}. {q}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_brief_terminal(brief: PreCallBrief, console: Console) -> None:
+    """Render a crisp 1-screen 60-Second Pre-Call Brief to the terminal."""
+    header = Text()
+    header.append(" 60-SEC BRIEF ", style="bold black on cyan")
+    header.append(f"  {brief.company}", style="bold white")
+    if brief.role_title:
+        header.append(" — ", style="dim")
+        header.append(brief.role_title, style="bold cyan")
+    header.append(f"  ({brief.round_type})", style="dim")
+    if brief.interviewer:
+        header.append(f"  · with {brief.interviewer}", style="white")
+    header.append("\n\n")
+    header.append(brief.headline, style="white")
+
+    console.print()
+    console.print(Panel(header, border_style="cyan", padding=(1, 2)))
+
+    if brief.top_traps:
+        t_lines = [
+            f"[bold red]![/] [bold]{escape(t.trap)}[/]\n  [green]Do this:[/] {escape(t.fix_cue)}"
+            for t in brief.top_traps
+        ]
+        console.print(Panel("\n".join(t_lines), title="[bold red]Your Top Traps to Avoid Today[/]", border_style="red", padding=(0, 2)))
+
+    if brief.company_context:
+        c_lines = "\n".join(f"• {escape(item)}" for item in brief.company_context)
+        console.print(Panel(c_lines, title="[bold blue]Company & JD Context[/]", border_style="blue", padding=(0, 2)))
+
+    if brief.prior_round_intel:
+        i_lines = "\n".join(f"• {escape(item)}" for item in brief.prior_round_intel)
+        console.print(Panel(i_lines, title="[bold magenta]Prior Round Intel[/]", border_style="magenta", padding=(0, 2)))
+
+    if brief.stories_to_deploy:
+        s_lines = [
+            f"• [cyan]{escape(f'[{s.evidence_id}]')}[/] [bold]{escape(s.angle)}[/] — {escape(s.why_now)}"
+            for s in brief.stories_to_deploy
+        ]
+        console.print(Panel("\n".join(s_lines), title="[bold green]Best CV Stories to Deploy[/]", border_style="green", padding=(0, 2)))
+
+    if brief.questions_to_ask:
+        q_lines = "\n".join(f"{i}. {escape(q)}" for i, q in enumerate(brief.questions_to_ask, 1))
+        console.print(Panel(q_lines, title="[bold cyan]Questions to Ask[/]", border_style="cyan", padding=(0, 2)))
+
     console.print()

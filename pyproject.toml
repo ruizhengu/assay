@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "assay-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Anti-slop job diligence and interview compounding CLI — pre-apply BS checks, hidden sibling roles, and CV-grounded talking points."
 readme = "README.md"
 license = { file = "LICENSE" }
