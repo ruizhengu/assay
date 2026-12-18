@@ -1,7 +1,21 @@
-# assay
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="assay" src="assets/logo-dark.svg" width="320">
+  </picture>
+</p>
 
-> **Anti-slop job diligence & interview compounding CLI.**  
-> Filter out disguised roles, ghost reqs, and comp/visa traps *before* you apply — strictly local-first, BYO API key.
+<p align="center">
+  <strong>Anti-slop job diligence &amp; interview compounding CLI.</strong><br/>
+  Filter out disguised roles, ghost reqs, and comp/visa traps <em>before</em> you apply — strictly local-first, BYO API key.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ruizhengu/assay/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776AB.svg?style=flat-square" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/local--first-BYO%20API%20key-10B981.svg?style=flat-square" alt="Local-first BYO API key">
+</p>
 
 Job boards are flooded with AI auto-apply spam. **`assay`** does the opposite: it treats job hunting like due diligence. Point it at a job URL and get a blunt **GO / MAYBE / SKIP** card, hidden alternative roles on the same board, an honest CV gap matrix, and voice-locked talking points grounded in your real shipped work.
 
