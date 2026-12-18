@@ -30,6 +30,12 @@ reviews:
     - path: "src/assay/slop.py"
       instructions: |
         Verify the anti-slop linter remains deterministic and grounded: every `cited_evidence_ids` entry must validate against `CVProfile.evidence_ids` (experience + projects), and word-boundary matching must catch both built-in and custom `cv.voice.banned_phrases`.
+    - path: "src/assay/{db,transcript,verifier,debrief,brief}.py"
+      instructions: |
+        Keep core v0.2 engine modules strictly UI-agnostic (zero `typer` or `rich` imports) so FastAPI can wrap them directly in v0.3.
+        - `transcript.py` must cleanly handle all 3 input tiers (timestamped VTT/SRT, plain multi-speaker dialogue, and Wispr Flow recaps/summaries without timestamps).
+        - `verifier.py` must enforce verbatim quote + timestamp matching on Tier 1, verbatim substring matching on Tier 2, no fabricated timestamps on Tier 2/3, and valid `CVProfile.evidence_ids` on `story_performance`.
+        - `db.py` must use parameterized SQLite queries, safe FTS5 quoting, and idempotent v0.1 check syncing.
     - path: "src/assay/profile.py"
       instructions: |
         Preserve 100% deterministic, offline conversion for RenderCV YAML and JSON Resume (zero LLM tokens, zero hallucinated metrics) and keep direct `--cv` auto-detection working alongside `assay init --from`.

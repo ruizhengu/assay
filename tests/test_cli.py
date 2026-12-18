@@ -28,7 +28,7 @@ def test_cli_version_and_doctor(tmp_path: Path, monkeypatch) -> None:
 
     res_v = runner.invoke(app, ["version"])
     assert res_v.exit_code == 0
-    assert "assay 0.1.0" in res_v.output
+    assert "assay 0.2.0" in res_v.output
 
     res_d = runner.invoke(app, ["doctor"])
     assert res_d.exit_code == 0
@@ -117,3 +117,67 @@ def test_cli_check_fast_vs_deep_modes(tmp_path: Path, monkeypatch) -> None:
     res_deep = runner.invoke(app, ["check", str(jd), "--no-llm", "--deep", "--json", "--no-save"])
     assert res_deep.exit_code == 0
     assert json.loads(res_deep.output)["mode"] == "deep"
+
+
+def test_cli_v02_compounding_loop_debrief_patterns_brief_outcome(tmp_path: Path, monkeypatch) -> None:
+    _isolate_home(tmp_path, monkeypatch)
+
+    class StubLLM:
+        provider = "fake"
+        model = "fake-1"
+
+        def complete_json(self, system: str, user: str, *, reasoning_effort=None, on_progress=None):
+            del system, user, reasoning_effort, on_progress
+            return {
+                "verdict": "LEAN_HIRE",
+                "round_type": "coding",
+                "calibrated_level": "Senior",
+                "pass_odds_low": 55,
+                "pass_odds_high": 70,
+                "committee_summary": "Good debugging recovery after one nudge.",
+                "interviewer_intel": {"tech_stack": ["LangGraph"], "next_round_clues": ["System design next"]},
+                "story_performance": [],
+                "pattern_signals": [
+                    {
+                        "slug": "clarify-constraints-first",
+                        "title": "Coding before clarifying constraints",
+                        "category": "debugging",
+                        "fix_cue": "Spend 2 minutes confirming edge cases first.",
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(cli_mod, "create_llm_client", lambda provider=None, model=None: StubLLM())
+
+    recap_file = tmp_path / "archways_recap.txt"
+    recap_file.write_text(
+        "Wispr Flow recap: Finished Archways coding round. Started coding a bit early before clarifying constraints. "
+        "They use LangGraph and said system design is next.",
+        encoding="utf-8",
+    )
+
+    res_deb = runner.invoke(app, ["debrief", str(recap_file), "--company", "Archways", "--round", "auto", "--json"])
+    assert res_deb.exit_code == 0
+    deb_payload = json.loads(res_deb.output)
+    assert deb_payload["input_tier"] == "recap_or_summary"
+    assert deb_payload["verdict"] == "LEAN_HIRE"
+    assert deb_payload["id"]
+
+    # Also verify terminal rendering does not crash on bracketed timestamps/IDs
+    res_term = runner.invoke(app, ["debrief", str(recap_file), "--company", "Archways", "--no-save"])
+    assert res_term.exit_code == 0
+    assert "Archways" in res_term.output
+
+    res_pat = runner.invoke(app, ["patterns"], env={"COLUMNS": "140"})
+    assert res_pat.exit_code == 0
+    assert "clarify-constraints-first" in res_pat.output
+
+    res_brief = runner.invoke(app, ["brief", "Archways", "--round", "system_design", "--no-llm", "--json"])
+    assert res_brief.exit_code == 0
+    brief_payload = json.loads(res_brief.output)
+    assert brief_payload["top_traps"][0]["pattern_slug"] == "clarify-constraints-first"
+    assert any("LangGraph" in x for x in brief_payload["prior_round_intel"])
+
+    res_out = runner.invoke(app, ["outcome", "Archways", "passed", "--note", "Moved to final round"])
+    assert res_out.exit_code == 0
+    assert "PASSED" in res_out.output
