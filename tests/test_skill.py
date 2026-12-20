@@ -15,6 +15,7 @@ from assay.cli import app
 from assay.models import (
     BriefStory,
     CitedObservation,
+    CommitteeVerdict,
     DebriefReport,
     DiligenceReport,
     InputTier,
@@ -27,7 +28,6 @@ from assay.models import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_PATH = REPO_ROOT / "skills" / "assay" / "SKILL.md"
-SHELL_STOP_TOKENS = {"|", "&&", "||", ";"}
 
 
 def _parse_skill(path: Path) -> tuple[dict, str]:
@@ -66,7 +66,7 @@ def _validate_assay_command_line(line: str, commands: dict[str, set[str]]) -> st
 
     valid_flags = commands[subcmd]
     for tok in tokens[2:]:
-        if tok in SHELL_STOP_TOKENS:
+        if tok in {"|", "&&", "||", ";"}:
             break
         if tok in {"-", "<", ">"}:
             continue
@@ -107,12 +107,11 @@ def test_skill_frontmatter_conforms_to_agent_skills_spec() -> None:
     assert body.strip()
 
 
-def test_skill_cli_commands_flags_and_contract_match_codebase() -> None:
+def test_skill_cli_commands_and_flags_match_real_app() -> None:
     _, body = _parse_skill(SKILL_PATH)
     commands = _registered_cli_commands()
     all_valid_flags = {flag for flags in commands.values() for flag in flags}
 
-    # 1. Validate every `assay ...` line inside fenced bash blocks
     code_blocks = re.findall(r"```bash\n(.*?)```", body, flags=re.DOTALL)
     assert code_blocks, "Expected at least one bash example block in SKILL.md"
 
@@ -126,7 +125,6 @@ def test_skill_cli_commands_flags_and_contract_match_codebase() -> None:
             if subcmd:
                 found_commands.add(subcmd)
 
-    # 2. Validate inline `assay <subcmd> ...` snippets and standalone `--flag` references
     body_without_fences = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
     for snippet in re.findall(r"`([^`]+)`", body_without_fences):
         if snippet.startswith("assay "):
@@ -136,19 +134,33 @@ def test_skill_cli_commands_flags_and_contract_match_codebase() -> None:
         elif re.fullmatch(r"--[a-z][a-z0-9-]*", snippet):
             assert snippet in all_valid_flags, f"Unknown inline flag `{snippet}` in SKILL.md"
 
-    # 3. Ensure all core workflows are covered
     for expected in {"doctor", "init", "check", "debrief", "brief", "patterns", "outcome", "history"}:
         assert expected in found_commands, f"Expected `assay {expected}` workflow in SKILL.md"
 
-    # 4. Ensure documented enum literals and JSON fields exist in Pydantic models
-    for literal in (*get_args(RoundType), *get_args(OutcomeStatus), *get_args(InputTier)):
+
+def test_skill_documented_enums_and_fields_match_models() -> None:
+    _, body = _parse_skill(SKILL_PATH)
+
+    for literal in (
+        *get_args(RoundType),
+        *get_args(OutcomeStatus),
+        *get_args(InputTier),
+        *get_args(CommitteeVerdict),
+    ):
         assert f"`{literal}`" in body, f"Expected documented literal `{literal}` in SKILL.md"
 
-    assert "evidence_quote" in RedFlagItem.model_fields
-    assert "timestamp" in CitedObservation.model_fields
-    assert "cited_evidence_ids" in TalkingPoint.model_fields
-    assert "evidence_id" in StoryPerformanceItem.model_fields
-    assert "evidence_id" in BriefStory.model_fields
-    assert "slop_audit" in DiligenceReport.model_fields
-    assert "verification" in DebriefReport.model_fields
-    assert "confidence_caveat" in DebriefReport.model_fields
+    documented_model_fields = [
+        ("evidence_quote", RedFlagItem),
+        ("timestamp", CitedObservation),
+        ("cited_evidence_ids", TalkingPoint),
+        ("evidence_id", StoryPerformanceItem),
+        ("evidence_id", BriefStory),
+        ("slop_audit", DiligenceReport),
+        ("verification", DebriefReport),
+        ("confidence_caveat", DebriefReport),
+    ]
+    for field_name, model_cls in documented_model_fields:
+        assert field_name in body, f"Expected `{field_name}` documented in SKILL.md"
+        assert field_name in model_cls.model_fields, (
+            f"Documented field `{field_name}` missing from {model_cls.__name__}"
+        )

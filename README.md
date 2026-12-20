@@ -106,7 +106,7 @@ assay check <url> --md # pipe clean Markdown straight to Obsidian / Notion / pbc
 
 ### 6. Use as an AI Agent Skill (`SKILL.md`)
 
-A portable [`skills/assay/SKILL.md`](skills/assay/SKILL.md) (conforming to the [Agent Skills](https://agentskills.io) format for Claude Code, Cursor, Codex, Antigravity, and [Agensi.io](https://www.agensi.io)) is included so coding agents invoke the grounded `assay` CLI underneath instead of improvising prompt-only guesses.
+A portable [`skills/assay/SKILL.md`](skills/assay/SKILL.md) (conforming to the [Agent Skills](https://agentskills.io) format for Claude Code, Cursor, Codex, Antigravity, and [Agensi.io](https://www.agensi.io)) is included. It works standalone with zero setup on your agent's own LLM and automatically upgrades to the local `assay` CLI (`--no-llm --json` or full SQLite mode) when installed.
 
 ---
 
