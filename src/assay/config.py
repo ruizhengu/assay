@@ -13,6 +13,9 @@ DEFAULT_HOME_DIR = Path.home() / ".assay"
 class AssayPaths:
     data_dir: Path
     checks_dir: Path
+    debriefs_dir: Path
+    briefs_dir: Path
+    db_path: Path
     cv_path: Path | None
 
 
@@ -92,5 +95,8 @@ def resolve_paths(explicit_cv: Path | None = None, cwd: Path | None = None) -> A
     return AssayPaths(
         data_dir=data_dir,
         checks_dir=data_dir / "checks",
+        debriefs_dir=data_dir / "debriefs",
+        briefs_dir=data_dir / "briefs",
+        db_path=data_dir / "assay.db",
         cv_path=cv_path,
     )
