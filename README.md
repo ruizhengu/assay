@@ -104,6 +104,10 @@ assay doctor           # verify detected cv.yaml, storage dir, and active LLM pr
 assay check <url> --md # pipe clean Markdown straight to Obsidian / Notion / pbcopy
 ```
 
+### 6. Use as an AI Agent Skill (`SKILL.md`)
+
+A portable [`skills/assay/SKILL.md`](skills/assay/SKILL.md) (conforming to the [Agent Skills](https://agentskills.io) format for Claude Code, Cursor, Codex, Antigravity, and [Agensi.io](https://www.agensi.io)) is included so coding agents invoke the grounded `assay` CLI underneath instead of improvising prompt-only guesses.
+
 ---
 
 ## Example Output (`assay check <url> --deep`)
